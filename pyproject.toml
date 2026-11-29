@@ -45,7 +45,7 @@ dev = [
 Documentation = "README.md"
 
 [tool.setuptools]
-py-modules = ["app", "executive_brief", "improvement_agent", "policy_engine", "overlord_db", "mcp_server"]
+py-modules = ["app", "storage", "batch_runner", "structured_parser", "inbox_watcher", "executive_brief", "improvement_agent", "policy_engine", "overlord_db", "mcp_server"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"

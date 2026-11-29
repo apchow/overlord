@@ -562,14 +562,32 @@ def build_brief_data(
     total_items = len(po_items) + len(invoice_items)
     if not total_items:
         total_items = max(len(ann_items), len(flagged_items), 1)
+    inv_tax = invoice_data.get("tax_split") or {}
+    hsn_list = list(
+        dict.fromkeys(
+            [str(h) for h in (invoice_data.get("hsn_codes") or []) if h]
+            + [str(h) for h in (po_data.get("hsn_codes") or []) if h]
+            + [str(item.get("hsn_sac")) for item in (invoice_data.get("line_items") or []) if item.get("hsn_sac")]
+        )
+    )
     cum_protected = _money(cumulative_recovered)
 
     return {
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "audit_run_id": str(audit_ctx.get("audit_id") or ""),
+        "client_id": str(audit_ctx.get("client_id") or "default_demo"),
         "po_id": str(audit_ctx.get("po_id") or po_data.get("po_number") or "PO #8842"),
         "inv_id": str(audit_ctx.get("inv_id") or invoice_data.get("invoice_number") or "INV-2024-001"),
-        "vendor": str(audit_ctx.get("vendor") or po_data.get("vendor") or "Apex Cognitive Systems LLC"),
+        "vendor": str(audit_ctx.get("vendor") or invoice_data.get("vendor") or po_data.get("vendor") or "Apex Cognitive Systems LLC"),
+        "vendor_gstin": str(invoice_data.get("vendor_gstin") or po_data.get("vendor_gstin") or ""),
+        "hsn_codes": hsn_list,
+        "invoice_date": str(invoice_data.get("invoice_date") or po_data.get("issue_date") or ""),
+        "currency": str(invoice_data.get("currency") or po_data.get("currency") or "USD"),
+        "subtotal": _money(invoice_data.get("subtotal", invoice_total)),
+        "cgst": _money(inv_tax.get("cgst", 0.0)),
+        "sgst": _money(inv_tax.get("sgst", 0.0)),
+        "igst": _money(inv_tax.get("igst", 0.0)),
+        "tax_amount": _money(invoice_data.get("tax_amount", inv_tax.get("total_tax", 0.0))),
         "audit_mode": str(audit_ctx.get("audit_mode") or "3-Way Match"),
         "status": status,
         "total_documents_processed": 2 if "2-Way" in str(audit_ctx.get("audit_mode", "")) else 3,
@@ -687,21 +705,136 @@ def render_brief_markdown(brief: dict[str, Any]) -> str:
     return render_brief_markdown_legacy(brief)
 
 
+def _compute_accounting_fields(
+    row: dict[str, Any],
+    *,
+    currency: str = "USD",
+    client_name: str = "",
+    default_date: str = "",
+) -> dict[str, Any]:
+    """Derive TallyPrime / Zoho Books import-ready fields preserving Approved + Hold_Amount == Billed."""
+    billed = _money(row.get("invoice_billed") if "invoice_billed" in row else row.get("billed", 0.0))
+    po_auth = _money(row.get("po_authorized", 0.0))
+    variance = _money(row.get("variance", 0.0))
+    recovered = _money(row.get("recovered", row.get("funds_protected", 0.0)))
+    status_raw = str(row.get("status") or "UNKNOWN")
+    is_cleared = "CLEAR" in status_raw.upper()
+    violations = row.get("violations") or []
+    top_viol = str(row.get("top_violation") or "")
+
+    has_full_block = any("BLOCK" in str(v.get("action", "")).upper() for v in violations if isinstance(v, dict)) or "BLOCK" in top_viol.upper()
+    if is_cleared:
+        approved = billed
+        hold_amount = 0.0
+    elif has_full_block or recovered >= billed:
+        approved = 0.0
+        hold_amount = billed
+    else:
+        hold_amount = _money(min(billed, max(recovered, variance, max(billed - po_auth, 0.0))))
+        approved = _money(max(billed - hold_amount, 0.0))
+
+    # Reconcile any float rounding penny onto approved so Approved + Hold_Amount == Billed strictly
+    if round(approved + hold_amount, 2) != round(billed, 2):
+        approved = _money(max(billed - hold_amount, 0.0))
+
+    cgst = _money(row.get("cgst", 0.0))
+    sgst = _money(row.get("sgst", 0.0))
+    igst = _money(row.get("igst", 0.0))
+    tax_split_sum = _money(cgst + sgst + igst)
+    total_tax = tax_split_sum if tax_split_sum > 0 else _money(row.get("tax_amount", 0.0))
+    subtotal = _money(row.get("subtotal", round(max(billed - total_tax, 0.0), 2)))
+
+    raw_hsn = row.get("hsn_codes") or row.get("hsn_sac") or []
+    hsn_str = "; ".join(str(x) for x in raw_hsn if str(x).strip()) if isinstance(raw_hsn, (list, tuple)) else str(raw_hsn)
+    inv_date = str(row.get("invoice_date") or default_date[:10] or "").strip()
+    po_ref = str(row.get("po_id") or row.get("po_ref") or "")
+    inv_no = str(row.get("invoice_id") or row.get("inv_id") or "")
+    vendor = str(row.get("vendor") or "")
+    gstin = str(row.get("vendor_gstin") or row.get("gstin") or "").strip().upper()
+    curr = str(row.get("currency") or currency or "USD").upper()
+    status_label = "CLEARED" if is_cleared else "FLAGGED"
+
+    return {
+        "Client_Name": client_name or str(row.get("client_name") or ""),
+        "Voucher_Date": inv_date or default_date[:10],
+        "Voucher_Type": "Purchase" if is_cleared else "Purchase Hold / Debit Note",
+        "PO_Ref": po_ref,
+        "Invoice_No": inv_no,
+        "Invoice_Date": inv_date,
+        "Vendor": vendor,
+        "GSTIN": gstin,
+        "HSN_SAC": hsn_str,
+        "Currency": curr,
+        "Subtotal": subtotal,
+        "CGST": cgst,
+        "SGST": sgst,
+        "IGST": igst,
+        "Total_Tax": total_tax,
+        "Billed": billed,
+        "Approved": approved,
+        "Hold_Amount": hold_amount,
+        "Status": status_label,
+        "Ledger_Account": "Accounts Payable - Trade",
+        "Tax_Ledger": "Input CGST/SGST/IGST" if total_tax > 0 else "Exempt / Zero Tax",
+        "Narration": f"3-Way AP Audit {inv_no} against {po_ref}" + (f" ({top_viol})" if top_viol and not is_cleared else ""),
+    }
+
+
 def render_brief_csv(brief: dict[str, Any]) -> str:
     """Render an executive boardroom brief as CSV (preserves both unified and legacy models)."""
     if "top_3_exceptions" in brief:
         output = io.StringIO(newline="")
         cum = brief.get("cumulative_ledger_recovered", brief.get("cumulative_ledger_protected", 0.0))
         exceptions = brief.get("top_3_exceptions") or []
+        acct = _compute_accounting_fields(
+            {
+                "po_id": brief["po_id"],
+                "invoice_id": brief["inv_id"],
+                "vendor": brief["vendor"],
+                "vendor_gstin": brief.get("vendor_gstin", ""),
+                "hsn_codes": brief.get("hsn_codes", []),
+                "invoice_date": brief.get("invoice_date", ""),
+                "currency": brief.get("currency", "USD"),
+                "po_authorized": brief["po_authorized"],
+                "invoice_billed": brief["invoice_billed"],
+                "variance": brief["variance"],
+                "recovered": brief["funds_protected"],
+                "subtotal": brief.get("subtotal", brief["invoice_billed"]),
+                "cgst": brief.get("cgst", 0.0),
+                "sgst": brief.get("sgst", 0.0),
+                "igst": brief.get("igst", 0.0),
+                "tax_amount": brief.get("tax_amount", 0.0),
+                "status": "CLEARED" if not exceptions else "FLAGGED",
+                "top_violation": exceptions[0]["title"] if exceptions else "",
+                "violations": [{"action": e.get("action", "")} for e in exceptions],
+            },
+            currency=str(brief.get("currency", "USD")),
+            default_date=str(brief.get("generated_at_utc", "")),
+        )
         fieldnames = [
             "generated_at_utc", "po_id", "inv_id", "vendor", "status",
             "po_authorized", "invoice_billed", "variance", "funds_protected",
             "cumulative_ledger_recovered", "annualized_cfo_roi",
+            "GSTIN", "HSN_SAC", "PO_Ref", "Invoice_No", "Invoice_Date",
+            "Billed", "CGST", "SGST", "IGST", "Approved", "Hold_Amount",
             "exception_rank", "source", "title", "severity", "dollar_impact", "action",
             "citation_line_or_field", "citation_clause_or_rule", "citation_log_entry", "citation_metric",
         ]
         writer = csv.DictWriter(output, fieldnames=fieldnames)
         writer.writeheader()
+        common_acct = {
+            "GSTIN": acct["GSTIN"],
+            "HSN_SAC": acct["HSN_SAC"],
+            "PO_Ref": acct["PO_Ref"],
+            "Invoice_No": acct["Invoice_No"],
+            "Invoice_Date": acct["Invoice_Date"],
+            "Billed": acct["Billed"],
+            "CGST": acct["CGST"],
+            "SGST": acct["SGST"],
+            "IGST": acct["IGST"],
+            "Approved": acct["Approved"],
+            "Hold_Amount": acct["Hold_Amount"],
+        }
         if not exceptions:
             writer.writerow({
                 "generated_at_utc": brief["generated_at_utc"],
@@ -715,6 +848,7 @@ def render_brief_csv(brief: dict[str, Any]) -> str:
                 "funds_protected": brief["funds_protected"],
                 "cumulative_ledger_recovered": cum,
                 "annualized_cfo_roi": brief["annualized_cfo_roi"],
+                **common_acct,
                 "exception_rank": 0,
                 "source": "None",
                 "title": "No Exceptions Flagged",
@@ -741,6 +875,7 @@ def render_brief_csv(brief: dict[str, Any]) -> str:
                     "funds_protected": brief["funds_protected"],
                     "cumulative_ledger_recovered": cum,
                     "annualized_cfo_roi": brief["annualized_cfo_roi"],
+                    **common_acct,
                     "exception_rank": exc["rank"],
                     "source": exc["source"],
                     "title": exc["title"],
@@ -960,7 +1095,10 @@ def export_executive_brief(
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
     selected = (export_format or "PDF").strip().upper()
 
-    if "CSV" in selected:
+    if "TALLY" in selected or "ZOHO" in selected:
+        out_path = outdir / f"Overlord_Tally_Zoho_Import_{stamp}.csv"
+        out_path.write_text(render_tally_zoho_csv(brief), encoding="utf-8-sig", newline="")
+    elif "CSV" in selected:
         out_path = outdir / f"Overlord_Executive_Brief_{stamp}.csv"
         out_path.write_text(render_brief_csv(brief), encoding="utf-8-sig", newline="")
     elif "MARKDOWN" in selected or selected.endswith(".MD") or selected == "MD":
@@ -974,4 +1112,430 @@ def export_executive_brief(
 
     if is_compiled_brief:
         return str(out_path)
+    return os.path.abspath(str(out_path)), md_preview
+
+
+def _currency_prefix(currency: str) -> str:
+    return {
+        "USD": "$",
+        "INR": "INR ",
+        "EUR": "EUR ",
+        "GBP": "GBP ",
+    }.get((currency or "USD").strip().upper(), "$")
+
+
+def _fmt_currency(value: Any, currency: str = "USD") -> str:
+    return f"{_currency_prefix(currency)}{_money(value):,.2f}"
+
+
+def build_batch_brief_data(
+    batch_result: dict[str, Any],
+    client_name: str | None = None,
+    currency: str | None = None,
+) -> dict[str, Any]:
+    """Compile a consolidated multi-invoice client brief from batch_runner.run_batch_audit()."""
+    if not isinstance(batch_result, dict) or not batch_result.get("summary_rows"):
+        raise ValueError("Run a batch audit with at least one PO/Invoice pair before exporting a consolidated brief.")
+
+    kpis = batch_result.get("kpis") or {}
+    c_name = str(client_name or batch_result.get("client_name") or batch_result.get("client_id") or "Enterprise Client")
+    c_curr = str(currency or batch_result.get("currency") or "USD").strip().upper() or "USD"
+
+    rows = list(batch_result.get("summary_rows") or [])
+    pair_contexts = list(batch_result.get("pair_contexts") or [])
+
+    # Rank exceptions across the entire batch unless pre-ranked on batch_result
+    raw_candidates = list(batch_result.get("all_exception_candidates") or [])
+    if not raw_candidates:
+        for pair_ctx in pair_contexts:
+            try:
+                single = build_brief_data(pair_ctx)
+            except Exception:
+                continue
+            for exc in single.get("top_3_exceptions") or []:
+                raw_candidates.append({
+                    **exc,
+                    "po_id": single.get("po_id", ""),
+                    "inv_id": single.get("inv_id", ""),
+                    "vendor": single.get("vendor", ""),
+                })
+
+    ranked = sorted(
+        raw_candidates,
+        key=lambda item: (
+            SEVERITY_RANK.get(str(item.get("severity", "HIGH")).upper(), 2),
+            _money(item.get("dollar_impact")),
+        ),
+        reverse=True,
+    )[:3]
+
+    top_3_exceptions: list[dict[str, Any]] = []
+    for idx, exc in enumerate(ranked, start=1):
+        prefix = f"[{exc.get('inv_id') or exc.get('po_id') or 'BATCH'}] " if exc.get("inv_id") or exc.get("po_id") else ""
+        title = str(exc.get("title") or "Batch Exception")
+        if prefix and not title.startswith("["):
+            title = f"{prefix}{title}"
+        top_3_exceptions.append({
+            "rank": idx,
+            "exception_id": exc.get("exception_id", f"BATCH-{idx:03d}"),
+            "po_id": exc.get("po_id", ""),
+            "inv_id": exc.get("inv_id", ""),
+            "vendor": exc.get("vendor", ""),
+            "source": exc.get("source", "Batch Reconciliation Engine"),
+            "title": title,
+            "severity": str(exc.get("severity", "HIGH")).upper(),
+            "reason": str(exc.get("reason", "")),
+            "action": str(exc.get("action", "REVIEW")),
+            "dollar_impact": _money(exc.get("dollar_impact")),
+            "citations": exc.get("citations") or {
+                "line_or_field": "Consolidated batch document line",
+                "clause_or_rule": "Active client policy & 3-Way match gate",
+                "log_entry": "Batch audit run logged in SQLite client ledger",
+                "metric": f"Protected={_fmt_currency(exc.get('dollar_impact'), c_curr)}",
+            },
+        })
+
+    total_pairs = int(kpis.get("total_pairs_audited", len(rows)) or len(rows))
+    flagged_count = int(kpis.get("flagged_count", sum(1 for r in rows if r.get("status") == "FLAGGED")) or 0)
+    cleared_count = int(kpis.get("cleared_count", max(total_pairs - flagged_count, 0)) or 0)
+    total_po = _money(kpis.get("total_po_authorized", sum(_money(r.get("po_authorized")) for r in rows)))
+    total_billed = _money(kpis.get("total_invoice_billed", sum(_money(r.get("invoice_billed")) for r in rows)))
+    total_variance = _money(kpis.get("total_variance", sum(_money(r.get("variance")) for r in rows)))
+    total_blocked = _money(kpis.get("total_leakage_blocked", sum(_money(r.get("recovered")) for r in rows)))
+    annual_savings = _money(kpis.get("estimated_annualized_savings", round(total_blocked * 12.0, 2)))
+    total_line_items = int(kpis.get("total_line_items_processed", 0) or 0)
+
+    return {
+        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "client_id": str(batch_result.get("client_id") or "default_demo"),
+        "client_name": c_name,
+        "currency": c_curr,
+        "audit_mode": str(batch_result.get("audit_mode") or "3-Way Match"),
+        "total_pairs_audited": total_pairs,
+        "flagged_count": flagged_count,
+        "cleared_count": cleared_count,
+        "total_line_items_processed": total_line_items,
+        "total_po_authorized": total_po,
+        "total_invoice_billed": total_billed,
+        "total_variance": total_variance,
+        "total_leakage_blocked": total_blocked,
+        "estimated_annualized_savings": annual_savings,
+        "per_invoice_rows": rows,
+        "top_3_exceptions": top_3_exceptions,
+    }
+
+
+def render_batch_brief_markdown(batch_brief: dict[str, Any]) -> str:
+    """Render consolidated multi-invoice client audit report as Markdown."""
+    curr = batch_brief.get("currency", "USD")
+    lines = [
+        f"### Consolidated Client Leakage Audit — Prepared for {batch_brief['client_name']}",
+        (
+            f"**Generated:** `{batch_brief['generated_at_utc']}` | "
+            f"**Client ID:** `{batch_brief['client_id']}` | "
+            f"**Currency:** `{curr}` | **Mode:** `{batch_brief['audit_mode']}`"
+        ),
+        "",
+        "| Consolidated Metric | Value | Consolidated Metric | Value |",
+        "| :--- | :--- | :--- | :--- |",
+        f"| **Total Pairs Audited** | `{batch_brief['total_pairs_audited']}` ({batch_brief['total_line_items_processed']} line items) | **Flagged / Cleared** | `{batch_brief['flagged_count']} Flagged` / `{batch_brief['cleared_count']} Cleared` |",
+        f"| **Total PO Authorized** | `{_fmt_currency(batch_brief['total_po_authorized'], curr)}` | **Total Billed** | `{_fmt_currency(batch_brief['total_invoice_billed'], curr)}` |",
+        f"| **Total Leakage Blocked** | **`{_fmt_currency(batch_brief['total_leakage_blocked'], curr)}`** | **Est. Annualized Savings (12×)** | **`{_fmt_currency(batch_brief['estimated_annualized_savings'], curr)}/yr`** |",
+        "",
+        "#### Top 3 Most Urgent Exceptions Across Batch",
+    ]
+    top_3 = batch_brief.get("top_3_exceptions") or []
+    if not top_3:
+        lines.append("- **No Exceptions Flagged:** All audited invoice pairs cleared cleanly (`0.00` variance).")
+    else:
+        for exc in top_3:
+            cit = exc["citations"]
+            lines.extend([
+                f"- **#{exc['rank']} [{exc['severity']}] {exc['title']}** — Impact: `{_fmt_currency(exc['dollar_impact'], curr)}` | Action: `{exc['action']}`",
+                f"  - **Line / Field:** `{cit['line_or_field']}`",
+                f"  - **Clause / Rule:** `{cit['clause_or_rule']}`",
+                f"  - **Telemetry Log:** `{cit['log_entry']}`",
+                f"  - **Verified Metric:** `{cit['metric']}`",
+            ])
+
+    lines.extend([
+        "",
+        "#### Batch Invoice Reconciliation Ledger",
+        "| PO | Invoice | Vendor | PO Auth | Billed | Variance | Protected | Status | Top Violation |",
+        "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- |",
+    ])
+    for row in batch_brief.get("per_invoice_rows") or []:
+        lines.append(
+            f"| `{row.get('po_id', '')}` | `{row.get('invoice_id', '')}` | {row.get('vendor', '')} | "
+            f"`{_fmt_currency(row.get('po_authorized', 0.0), curr)}` | `{_fmt_currency(row.get('invoice_billed', 0.0), curr)}` | "
+            f"`{_fmt_currency(row.get('variance', 0.0), curr)}` | `{_fmt_currency(row.get('recovered', 0.0), curr)}` | "
+            f"`{row.get('status', '')}` | {row.get('top_violation', '') or '—'} |"
+        )
+    return "\n".join(lines)
+
+
+def render_batch_brief_csv(batch_brief: dict[str, Any]) -> str:
+    """Render consolidated batch audit results with TallyPrime / Zoho Books columns as CSV."""
+    output = io.StringIO(newline="")
+    fieldnames = [
+        "generated_at_utc", "client_id", "client_name", "currency",
+        "po_id", "invoice_id", "vendor", "audit_mode",
+        "po_authorized", "invoice_billed", "variance", "funds_protected",
+        "status", "top_violation",
+        "GSTIN", "HSN_SAC", "PO_Ref", "Invoice_No", "Invoice_Date",
+        "Billed", "Subtotal", "CGST", "SGST", "IGST", "Total_Tax",
+        "Approved", "Hold_Amount", "Voucher_Type", "Ledger_Account", "Tax_Ledger",
+        "batch_total_pairs", "batch_flagged_count", "batch_total_leakage_blocked",
+        "batch_estimated_annualized_savings", "top3_citation_summary",
+    ]
+    writer = csv.DictWriter(output, fieldnames=fieldnames)
+    writer.writeheader()
+    top3_note = " | ".join(
+        f"#{e['rank']} [{e['severity']}] {e['title']} ({e['citations']['line_or_field']}; {e['citations']['clause_or_rule']})"
+        for e in (batch_brief.get("top_3_exceptions") or [])
+    )
+    for row in batch_brief.get("per_invoice_rows") or []:
+        acct = _compute_accounting_fields(
+            row,
+            currency=str(batch_brief.get("currency", "USD")),
+            client_name=str(batch_brief.get("client_name", "")),
+            default_date=str(batch_brief.get("generated_at_utc", "")),
+        )
+        writer.writerow({
+            "generated_at_utc": batch_brief["generated_at_utc"],
+            "client_id": batch_brief["client_id"],
+            "client_name": batch_brief["client_name"],
+            "currency": batch_brief["currency"],
+            "po_id": row.get("po_id", ""),
+            "invoice_id": row.get("invoice_id", ""),
+            "vendor": row.get("vendor", ""),
+            "audit_mode": row.get("audit_mode", batch_brief["audit_mode"]),
+            "po_authorized": _money(row.get("po_authorized")),
+            "invoice_billed": _money(row.get("invoice_billed")),
+            "variance": _money(row.get("variance")),
+            "funds_protected": _money(row.get("recovered")),
+            "status": row.get("status", ""),
+            "top_violation": row.get("top_violation", ""),
+            "GSTIN": acct["GSTIN"],
+            "HSN_SAC": acct["HSN_SAC"],
+            "PO_Ref": acct["PO_Ref"],
+            "Invoice_No": acct["Invoice_No"],
+            "Invoice_Date": acct["Invoice_Date"],
+            "Billed": acct["Billed"],
+            "Subtotal": acct["Subtotal"],
+            "CGST": acct["CGST"],
+            "SGST": acct["SGST"],
+            "IGST": acct["IGST"],
+            "Total_Tax": acct["Total_Tax"],
+            "Approved": acct["Approved"],
+            "Hold_Amount": acct["Hold_Amount"],
+            "Voucher_Type": acct["Voucher_Type"],
+            "Ledger_Account": acct["Ledger_Account"],
+            "Tax_Ledger": acct["Tax_Ledger"],
+            "batch_total_pairs": batch_brief["total_pairs_audited"],
+            "batch_flagged_count": batch_brief["flagged_count"],
+            "batch_total_leakage_blocked": batch_brief["total_leakage_blocked"],
+            "batch_estimated_annualized_savings": batch_brief["estimated_annualized_savings"],
+            "top3_citation_summary": top3_note,
+        })
+    return output.getvalue()
+
+
+def render_tally_zoho_csv(brief_or_batch: dict[str, Any]) -> str:
+    """Render a clean, flat TallyPrime / Zoho Books import-ready accounting CSV."""
+    output = io.StringIO(newline="")
+    fieldnames = [
+        "Client_Name", "Voucher_Date", "Voucher_Type", "PO_Ref", "Invoice_No",
+        "Invoice_Date", "Vendor", "GSTIN", "HSN_SAC", "Currency",
+        "Subtotal", "CGST", "SGST", "IGST", "Total_Tax",
+        "Billed", "Approved", "Hold_Amount", "Status",
+        "Ledger_Account", "Tax_Ledger", "Narration",
+    ]
+    writer = csv.DictWriter(output, fieldnames=fieldnames)
+    writer.writeheader()
+
+    if "per_invoice_rows" in brief_or_batch:
+        curr = str(brief_or_batch.get("currency", "USD"))
+        c_name = str(brief_or_batch.get("client_name", ""))
+        gen_dt = str(brief_or_batch.get("generated_at_utc", ""))
+        for row in brief_or_batch.get("per_invoice_rows") or []:
+            writer.writerow(_compute_accounting_fields(row, currency=curr, client_name=c_name, default_date=gen_dt))
+    else:
+        excs = brief_or_batch.get("top_3_exceptions") or []
+        single_row = {
+            "po_id": brief_or_batch.get("po_id", ""),
+            "invoice_id": brief_or_batch.get("inv_id", ""),
+            "vendor": brief_or_batch.get("vendor", ""),
+            "vendor_gstin": brief_or_batch.get("vendor_gstin", ""),
+            "hsn_codes": brief_or_batch.get("hsn_codes", []),
+            "invoice_date": brief_or_batch.get("invoice_date", ""),
+            "currency": brief_or_batch.get("currency", "USD"),
+            "po_authorized": brief_or_batch.get("po_authorized", 0.0),
+            "invoice_billed": brief_or_batch.get("invoice_billed", 0.0),
+            "variance": brief_or_batch.get("variance", 0.0),
+            "recovered": brief_or_batch.get("funds_protected", 0.0),
+            "subtotal": brief_or_batch.get("subtotal", brief_or_batch.get("invoice_billed", 0.0)),
+            "cgst": brief_or_batch.get("cgst", 0.0),
+            "sgst": brief_or_batch.get("sgst", 0.0),
+            "igst": brief_or_batch.get("igst", 0.0),
+            "tax_amount": brief_or_batch.get("tax_amount", 0.0),
+            "status": "CLEARED" if not excs else "FLAGGED",
+            "top_violation": excs[0]["title"] if excs else "",
+            "violations": [{"action": e.get("action", "")} for e in excs],
+        }
+        writer.writerow(
+            _compute_accounting_fields(
+                single_row,
+                currency=str(brief_or_batch.get("currency", "USD")),
+                client_name=str(brief_or_batch.get("client_id", "")),
+                default_date=str(brief_or_batch.get("generated_at_utc", "")),
+            )
+        )
+    return output.getvalue()
+
+
+def _render_batch_brief_html(batch_brief: dict[str, Any]) -> str:
+    """Build client-branded Consolidated Batch Executive Brief HTML for multi-page PyMuPDF PDF."""
+    curr = batch_brief.get("currency", "USD")
+    top_3 = batch_brief.get("top_3_exceptions") or []
+    exc_cards: list[str] = []
+    if not top_3:
+        exc_cards.append(
+            "<div style='border:1px solid #10B981; background:#ECFDF5; border-left:4px solid #10B981; "
+            "padding:10px; border-radius:4px; font-size:9.2pt; color:#065F46;'>"
+            "<strong>ALL BATCH PAIRS CLEARED:</strong> No overcharges or policy exceptions were detected."
+            "</div>"
+        )
+    else:
+        for exc in top_3:
+            cit = exc["citations"]
+            sev = str(exc["severity"]).upper()
+            accent = "#EF4444" if sev == "CRITICAL" else ("#F59E0B" if sev == "HIGH" else "#3B82F6")
+            exc_cards.append(
+                f"<div style='border:1px solid #CBD5E1; border-left:4px solid {accent}; "
+                "background:#F8FAFC; padding:8px 10px; margin-bottom:7px; border-radius:4px; page-break-inside:avoid;'>"
+                f"<div style='font-size:9.8pt; font-weight:700; color:#0F172A; margin-bottom:3px;'>"
+                f"#{exc['rank']} [{html.escape(sev)}] {html.escape(str(exc['title']))} "
+                f"<span style='color:{accent};'>({_fmt_currency(exc['dollar_impact'], curr)} | {html.escape(str(exc['action']))})</span>"
+                "</div>"
+                f"<div style='font-size:8.2pt; color:#334155; line-height:1.38;'>"
+                f"<b>Line / Field:</b> {html.escape(str(cit['line_or_field']))}<br/>"
+                f"<b>Clause / Rule:</b> {html.escape(str(cit['clause_or_rule']))}<br/>"
+                f"<b>Telemetry Log:</b> {html.escape(str(cit['log_entry']))}<br/>"
+                f"<b>Verified Metric:</b> {html.escape(str(cit['metric']))}"
+                "</div></div>"
+            )
+
+    table_rows_html: list[str] = []
+    for row in batch_brief.get("per_invoice_rows") or []:
+        st = str(row.get("status", "CLEARED"))
+        st_color = "#DC2626" if "FLAGGED" in st or "ERROR" in st else "#059669"
+        table_rows_html.append(
+            "<tr>"
+            f"<td>{html.escape(str(row.get('po_id', '')))}</td>"
+            f"<td>{html.escape(str(row.get('invoice_id', '')))}</td>"
+            f"<td>{html.escape(str(row.get('vendor', '')))}</td>"
+            f"<td style='text-align:right;'>{_fmt_currency(row.get('po_authorized', 0.0), curr)}</td>"
+            f"<td style='text-align:right;'>{_fmt_currency(row.get('invoice_billed', 0.0), curr)}</td>"
+            f"<td style='text-align:right;font-weight:700;color:{st_color};'>{_fmt_currency(row.get('recovered', 0.0), curr)}</td>"
+            f"<td style='color:{st_color};font-weight:700;'>{html.escape(st)}</td>"
+            f"<td>{html.escape(str(row.get('top_violation') or 'Cleared'))}</td>"
+            "</tr>"
+        )
+
+    return f"""
+    <html><head><style>
+      body {{ font-family: Helvetica, Arial, sans-serif; color: #0F172A; font-size: 9pt; line-height: 1.36; }}
+      table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; font-size: 8.2pt; }}
+      th {{ background: #0A0B0E; color: #F8FAFC; padding: 5px 6px; text-align: left; border: 1px solid #334155; }}
+      td {{ padding: 5px 6px; border: 1px solid #CBD5E1; }}
+      h2 {{ font-size: 10.5pt; color: #0F172A; border-bottom: 2px solid #0A0B0E; padding-bottom: 3px; margin: 10px 0 7px 0; }}
+    </style></head><body>
+      <div style="background:#0A0B0E; color:#FFFFFF; padding:13px 16px; border-bottom:4px solid #10B981; margin-bottom:10px;">
+        <div style="font-size:8pt; color:#34D399; letter-spacing:1px; font-weight:700;">
+          PROJECT OVERLORD // CONSOLIDATED BATCH LEAKAGE AUDIT
+        </div>
+        <div style="font-size:15pt; font-weight:700; margin-top:2px;">
+          PREPARED FOR: {html.escape(batch_brief['client_name'].upper())}
+        </div>
+        <div style="font-size:8.3pt; color:#CBD5E1; margin-top:3px;">
+          Generated: {html.escape(batch_brief['generated_at_utc'])} &nbsp;|&nbsp;
+          Client ID: {html.escape(batch_brief['client_id'])} &nbsp;|&nbsp;
+          Currency: {html.escape(curr)} &nbsp;|&nbsp;
+          Pairs Audited: {batch_brief['total_pairs_audited']}
+        </div>
+      </div>
+
+      <table>
+        <tr>
+          <td style="background:#F1F5F9;"><b>Pairs Audited</b><br/>{batch_brief['total_pairs_audited']} ({batch_brief['total_line_items_processed']} line items)</td>
+          <td style="background:#F1F5F9;"><b>Exceptions Flagged</b><br/><b style="color:#DC2626;">{batch_brief['flagged_count']} Flagged</b> / {batch_brief['cleared_count']} Cleared</td>
+          <td style="background:#F1F5F9;"><b>Total Leakage Blocked</b><br/><b style="color:#059669;">{_fmt_currency(batch_brief['total_leakage_blocked'], curr)}</b></td>
+          <td style="background:#F1F5F9;"><b>Est. Annualized Savings (12x)</b><br/><b style="color:#059669;">{_fmt_currency(batch_brief['estimated_annualized_savings'], curr)}/yr</b></td>
+        </tr>
+      </table>
+
+      <h2>TOP 3 MOST URGENT EXCEPTIONS ACROSS BATCH &amp; CITATIONS</h2>
+      {"".join(exc_cards)}
+
+      <h2>PER-INVOICE 3-WAY MATCH BREAKDOWN</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>PO</th><th>Invoice</th><th>Vendor</th>
+            <th style="text-align:right;">PO Auth</th><th style="text-align:right;">Billed</th>
+            <th style="text-align:right;">Protected</th><th>Status</th><th>Top Finding / Violation</th>
+          </tr>
+        </thead>
+        <tbody>{"".join(table_rows_html)}</tbody>
+      </table>
+    </body></html>
+    """
+
+
+def write_batch_brief_pdf(batch_brief: dict[str, Any], file_path: str | Path) -> str:
+    """Render a multi-page A4 consolidated client Executive Brief to PDF via PyMuPDF."""
+    output = Path(file_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    story = pymupdf.Story(html=_render_batch_brief_html(batch_brief))
+    writer = pymupdf.DocumentWriter(str(output))
+    try:
+        story.write(writer, lambda _rect_num, _filled: (pymupdf.Rect(0, 0, 595, 842), pymupdf.Rect(28, 28, 567, 814), None))
+    finally:
+        writer.close()
+        del writer
+    return str(output)
+
+
+def export_batch_executive_brief(
+    batch_result: dict[str, Any],
+    export_format: str = "PDF",
+    export_dir: str | Path = "workspace/exports",
+    client_name: str | None = None,
+    currency: str | None = None,
+) -> tuple[str, str]:
+    """Compile and export a client-branded Consolidated Batch Executive Brief (PDF, CSV, or MD)."""
+    brief = build_batch_brief_data(batch_result, client_name=client_name, currency=currency)
+    md_preview = render_batch_brief_markdown(brief)
+    outdir = Path(export_dir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", brief["client_name"]).strip("_") or "Client"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+    selected = (export_format or "PDF").strip().upper()
+
+    if "TALLY" in selected or "ZOHO" in selected:
+        out_path = outdir / f"Overlord_Tally_Zoho_{slug}_{stamp}.csv"
+        out_path.write_text(render_tally_zoho_csv(brief), encoding="utf-8-sig", newline="")
+    elif "CSV" in selected:
+        out_path = outdir / f"Overlord_Batch_Audit_{slug}_{stamp}.csv"
+        out_path.write_text(render_batch_brief_csv(brief), encoding="utf-8-sig", newline="")
+    elif "MARKDOWN" in selected or selected.endswith(".MD") or selected == "MD":
+        out_path = outdir / f"Overlord_Batch_Audit_{slug}_{stamp}.md"
+        out_path.write_text(md_preview + "\n", encoding="utf-8")
+    elif "PDF" in selected:
+        out_path = outdir / f"Overlord_Batch_Audit_{slug}_{stamp}.pdf"
+        write_batch_brief_pdf(brief, out_path)
+    else:
+        raise ValueError("Choose PDF, CSV, or Markdown as the export format.")
+
     return os.path.abspath(str(out_path)), md_preview

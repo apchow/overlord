@@ -44,8 +44,13 @@ from google.genai import types
 from langgraph.graph import END, START, StateGraph
 from PIL import Image, ImageDraw
 
+import batch_runner
+import inbox_watcher
 import overlord_db
-from executive_brief import export_executive_brief
+import policy_engine
+import storage
+import structured_parser
+from executive_brief import export_batch_executive_brief, export_executive_brief
 from improvement_agent import analyze_feedback
 from policy_engine import (
     DEFAULT_POLICIES,
@@ -58,8 +63,11 @@ from policy_engine import (
 )
 
 load_dotenv()
+_DEFAULT_POLICY_PATH = Path(policy_engine.POLICY_FILE).resolve()
 overlord_db.init_db()
 overlord_db.ensure_policy_baseline(load_policies())
+storage.init_db()
+_INBOX_WATCHER = inbox_watcher.InboxWatcherService()
 
 
 # ==============================================================================
@@ -183,10 +191,16 @@ CERT_EXPORT_DIR = os.path.join(BASE_DIR, "workspace", "exports")
 
 
 def extract_uploaded_document_text(file_path: str | None) -> str:
-    """Read real text from an uploaded PDF (via PyMuPDF) or plain-text file."""
+    """Read text from an uploaded PDF (PyMuPDF), plain-text, or scanned PDF/image (Gemini OCR)."""
     if not file_path or not os.path.isfile(file_path):
         return ""
     ext = Path(file_path).suffix.lower()
+    if ext in {".png", ".jpg", ".jpeg", ".webp"}:
+        ocr_text = structured_parser.extract_scanned_document_text(
+            file_path,
+            llm_backend=str(_RUNTIME_STATE.get("llm_backend", "Auto (Gemini → Local Ollama)")),
+        )
+        return ocr_text or f"[SCANNED IMAGE UPLOADED: {os.path.basename(file_path)} — Enable live Gemini key for OCR]"
     if ext == ".pdf":
         try:
             import pymupdf  # type: ignore
@@ -194,7 +208,14 @@ def extract_uploaded_document_text(file_path: str | None) -> str:
             doc = pymupdf.open(file_path)
             pages = [page.get_text("text").strip() for page in doc if page.get_text("text").strip()]
             doc.close()
-            return "\n\n".join(pages)
+            extracted = "\n\n".join(pages).strip()
+            if len(extracted) >= 20:
+                return extracted
+            ocr_text = structured_parser.extract_scanned_document_text(
+                file_path,
+                llm_backend=str(_RUNTIME_STATE.get("llm_backend", "Auto (Gemini → Local Ollama)")),
+            )
+            return ocr_text or extracted
         except Exception as exc:
             return f"[PDF PARSE ERROR: {exc}]"
     try:
@@ -238,12 +259,38 @@ def read_audit_receipts(limit: int = 25) -> list[dict[str, Any]]:
     return records[-limit:]
 
 
-def build_ledger_rows_and_total() -> tuple[list[list[Any]], float]:
-    """Render the SQL audit history, falling back cleanly to the JSONL compatibility ledger."""
+def build_ledger_rows_and_total(client_id: str | None = None) -> tuple[list[list[Any]], float]:
+    """Render client-scoped audit history from storage.py with SQLite/JSONL compatibility."""
+    active_cid = storage.normalize_client_id(
+        client_id or _RUNTIME_STATE.get("active_client_id", storage.DEFAULT_CLIENT_ID)
+    )
+    try:
+        client_records = storage.get_client_ledger(active_cid, limit=50)
+        if client_records:
+            rows: list[list[Any]] = []
+            recovered_total = 0.0
+            for record in client_records:
+                recovered = float(record.get("recovered", 0.0) or 0.0)
+                recovered_total += recovered
+                rows.append([
+                    record.get("timestamp", ""),
+                    record.get("po_id", "PO #8842"),
+                    record.get("invoice_id", "INV-2024-001"),
+                    record.get("audit_mode", "3-Way Match"),
+                    f"${float(record.get('po_authorized', 0.0)):,.2f}",
+                    f"${float(record.get('invoice_billed', 0.0)):,.2f}",
+                    f"${float(record.get('variance', 0.0)):,.2f}",
+                    record.get("status", "UNKNOWN"),
+                ])
+            return rows, round(recovered_total, 2)
+    except Exception:
+        pass
+    if active_cid != storage.DEFAULT_CLIENT_ID:
+        return [], 0.0
     try:
         db_records = overlord_db.list_audits(limit=50)
         if db_records:
-            rows: list[list[Any]] = []
+            rows = []
             recovered_total = 0.0
             for record in db_records:
                 recovered = float(record.get("recovered", 0.0) or 0.0)
@@ -364,61 +411,27 @@ def _cosine_sim(a: list[float], b: list[float]) -> float:
 # 3. REAL DOCUMENT PARSERS & LINE-ITEM RECONCILIATION ENGINE
 # ==============================================================================
 
-_LINE_ITEM_DOT_RE = re.compile(
-    r"^\s*(?:\d{1,2}\.\s*)?(.+?)\s*\.{2,}\s*\$([0-9,]+(?:\.[0-9]{1,2})?)\s*$"
-)
-_LINE_ITEM_COLON_RE = re.compile(
-    r"^\s*(?:\d{1,2}\.\s*)?(?!TOTAL|SUBTOTAL|MAXIMUM|AUTHORIZED|INVOICE|PO\s|BUYER|VENDOR|SKU)(.+?)\s*[:\-]\s*\$([0-9,]+(?:\.[0-9]{1,2})?)\s*$",
-    re.IGNORECASE,
-)
-
-
 def _extract_line_items(text: str) -> list[dict[str, Any]]:
-    """Parse real line items (description, qty, amount) from arbitrary PO or Invoice text."""
-    items: list[dict[str, Any]] = []
-    for raw_line in (text or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        upper = line.upper()
-        if any(skip in upper for skip in ("TOTAL DUE", "SUBTOTAL", "MAXIMUM AUTHORIZED", "AUTHORIZED AMOUNT", "SALES TAX")):
-            continue
-
-        m = _LINE_ITEM_DOT_RE.match(line) or _LINE_ITEM_COLON_RE.match(line)
-        if not m:
-            continue
-        desc = m.group(1).strip(" .-•")
-        amt = float(m.group(2).replace(",", ""))
-        qty_match = re.match(r"^(\d+)\s*x\s+(.+)$", desc, re.IGNORECASE)
-        qty = int(qty_match.group(1)) if qty_match else 1
-        items.append({"description": desc, "qty": qty, "amount": amt})
-    return items
+    """Parse line items (dot-leader, colon, pipe, or multi-column tables with HSN/SAC & tax)."""
+    return structured_parser.extract_line_items_regex(text)
 
 
-def parse_po_document(po_text: str) -> dict[str, Any]:
-    """Parse real PO text (edited or PDF-extracted) + run Gyansutr RAG clause retrieval."""
-    text = po_text.strip() or SCENARIOS[DEFAULT_SCENARIO]["po_text"]
-    po_m = re.search(r"(PO\s*#[A-Za-z0-9\-]+|PO-[A-Za-z0-9\-]+)", text, re.IGNORECASE)
-    po_id = po_m.group(1).upper() if po_m else "PO #8842"
-
-    vendor_m = re.search(r"VENDOR\s*:\s*([^\n(]+)", text, re.IGNORECASE)
-    vendor = vendor_m.group(1).strip() if vendor_m else "Apex Cognitive Systems LLC"
-
-    items = _extract_line_items(text)
-
-    cap_m = re.search(
-        r"(?:MAXIMUM\s+AUTHORIZED\s+AMOUNT|AUTHORIZED\s+AMOUNT|FLAT\s+FEE|TOTAL\s+AUTHORIZED)\s*[:\-]?\s*\$([0-9,]+(?:\.[0-9]{1,2})?)",
+def parse_po_document(
+    po_text: str,
+    use_llm: bool | None = None,
+    genai_client: Any = None,
+) -> dict[str, Any]:
+    """Parse messy/structured PO text via Gemini Structured JSON (with regex+GST safety net) + Gyansutr RAG."""
+    default_po = SCENARIOS[DEFAULT_SCENARIO]["po_text"]
+    text = (po_text or "").strip() or default_po
+    parsed = structured_parser.extract_po_structured(
         text,
-        re.IGNORECASE,
+        default_text=default_po,
+        use_llm=use_llm,
+        llm_backend=str(_RUNTIME_STATE.get("llm_backend", "Auto (Gemini → Local Ollama)")),
+        genai_client=genai_client,
     )
-    if cap_m:
-        authorized_amount = float(cap_m.group(1).replace(",", ""))
-    elif items:
-        authorized_amount = round(sum(i["amount"] for i in items), 2)
-    else:
-        all_dollars = re.findall(r"\$([0-9,]+(?:\.[0-9]{1,2})?)", text)
-        authorized_amount = float(all_dollars[-1].replace(",", "")) if all_dollars else 500.00
-
+    po_id = parsed["po_number"]
     chunks = chunk_text(text, max_words=60, overlap=12, section_hint=po_id)
     q_vec = _embed_text("authorized amount flat fee non-billable extras short-shipment")
     scored = sorted(
@@ -429,52 +442,30 @@ def parse_po_document(po_text: str) -> dict[str, Any]:
     top_chunks = [c for _, c in scored[:2]]
 
     return {
-        "po_number": po_id,
-        "vendor": vendor,
-        "line_items": items or [{"description": "Authorized Contracted Scope", "qty": 1, "amount": authorized_amount}],
-        "authorized_amount": authorized_amount,
+        **parsed,
         "chunk_count": len(chunks),
         "retrieved_sections": [c["section"] for c in top_chunks] or ["Section 1.2"],
         "retrieved_context": top_chunks[0]["text"] if top_chunks else text[:160],
     }
 
 
-def parse_invoice_document(inv_text: str, apply_tax: bool = False) -> dict[str, Any]:
-    """Parse real Vendor Invoice text (edited or PDF-extracted) into structured line items."""
-    text = inv_text.strip() or SCENARIOS[DEFAULT_SCENARIO]["inv_text"]
-    inv_m = re.search(r"\b(INV-[A-Za-z0-9\-]+)\b", text, re.IGNORECASE)
-    if not inv_m:
-        inv_m = re.search(
-            r"INVOICE\s*(?:NO\.?|NUMBER|#)?\s*[:#]\s*([A-Za-z0-9\-]+)",
-            text,
-            re.IGNORECASE,
-        )
-    invoice_id = inv_m.group(1).upper() if inv_m else "INV-2024-001"
-
-    items = _extract_line_items(text)
-    total_m = re.search(r"TOTAL\s+DUE\s*[:\-]?\s*\$([0-9,]+(?:\.[0-9]{1,2})?)", text, re.IGNORECASE)
-    if items:
-        subtotal = round(sum(i["amount"] for i in items), 2)
-        billed_total = float(total_m.group(1).replace(",", "")) if total_m else subtotal
-    elif total_m:
-        billed_total = float(total_m.group(1).replace(",", ""))
-        subtotal = billed_total
-    else:
-        all_dollars = re.findall(r"\$([0-9,]+(?:\.[0-9]{1,2})?)", text)
-        billed_total = float(all_dollars[-1].replace(",", "")) if all_dollars else 600.00
-        subtotal = billed_total
-
-    tax_amount = round(billed_total * 0.10, 2) if apply_tax else 0.0
-    total_with_tax = round(billed_total + tax_amount, 2)
-
-    return {
-        "invoice_number": invoice_id,
-        "line_items": items or [{"description": "Invoiced Total", "qty": 1, "amount": billed_total}],
-        "subtotal": subtotal,
-        "tax_rate": 0.10 if apply_tax else 0.0,
-        "tax_amount": tax_amount,
-        "billed_total": total_with_tax,
-    }
+def parse_invoice_document(
+    inv_text: str,
+    apply_tax: bool = False,
+    use_llm: bool | None = None,
+    genai_client: Any = None,
+) -> dict[str, Any]:
+    """Parse messy Vendor Invoice / GST bill via Gemini Structured JSON with deterministic math fallback."""
+    default_inv = SCENARIOS[DEFAULT_SCENARIO]["inv_text"]
+    text = (inv_text or "").strip() or default_inv
+    return structured_parser.extract_invoice_structured(
+        text,
+        apply_tax=apply_tax,
+        default_text=default_inv,
+        use_llm=use_llm,
+        llm_backend=str(_RUNTIME_STATE.get("llm_backend", "Auto (Gemini → Local Ollama)")),
+        genai_client=genai_client,
+    )
 
 
 def reconcile_three_way(
@@ -624,7 +615,13 @@ def draw_vision_xai_bounding_box(img_path: str, missing_label: str = "MISSING IN
 # 5. LANGGRAPH STATE & 4-NODE 3-WAY MATCH WORKFLOW
 # ==============================================================================
 
-class OverlordState(TypedDict):
+class _OptionalOverlordState(TypedDict, total=False):
+    client_id: str
+    db_path: str
+    persist_to_global_ledger: bool
+
+
+class OverlordState(_OptionalOverlordState):
     po_text: str
     gr_image_path: str | None
     invoice_text: str
@@ -824,19 +821,23 @@ def _call_gemini_safe(
 
 
 def po_parser_node(state: OverlordState) -> dict[str, Any]:
-    """Node 1 (PO Parser): Real text/PDF parsing + Gyansutr RAG clause indexing + Gemini verification."""
+    """Node 1 (PO Parser): Gemini Structured JSON + regex/GST fallback + Gyansutr RAG."""
     po_data = parse_po_document(state.get("po_text", ""))
-    gemini_note = _call_gemini_safe(
-        f"In 1 short sentence, state the PO number and authorized amount from:\n{state.get('po_text', '')[:1200]}",
-        model_name=os.getenv("GEMINI_PRO_MODEL", "gemini-3.5-flash"),
-    )
-    if gemini_note:
-        po_data["gemini_summary"] = gemini_note
+    if po_data.get("parser_mode") != "Gemini Structured JSON":
+        gemini_note = _call_gemini_safe(
+            f"In 1 short sentence, state the PO number and authorized amount from:\n{state.get('po_text', '')[:1200]}",
+            model_name=os.getenv("GEMINI_PRO_MODEL", "gemini-3.5-flash"),
+        )
+        if gemini_note:
+            po_data["gemini_summary"] = gemini_note
+    gstin = po_data.get("vendor_gstin") or ""
+    gst_note = f" | GSTIN: {gstin}" if gstin else ""
     logs = [
         _log("INIT :: Booting Overlord Financial Defense Engine (Gyansutr RAG + LangGraph)..."),
         _log(
             f"[STATE: ROUTING] -> Node 1: PO Parser ({po_data['po_number']}, "
-            f"{po_data['chunk_count']} RAG chunks) -> Authorized: ${po_data['authorized_amount']:,.2f}"
+            f"{po_data['chunk_count']} RAG chunks, {po_data.get('parser_mode', 'Regex+GST')}{gst_note}) "
+            f"-> Authorized: ${po_data['authorized_amount']:,.2f}"
         ),
     ]
     return {"po_data": po_data, "step_logs": logs, "logs": logs}
@@ -897,14 +898,24 @@ def vision_agent_node(state: OverlordState) -> dict[str, Any]:
 
 
 def invoice_parser_node(state: OverlordState) -> dict[str, Any]:
-    """Node 3 (Invoice Parser): Dynamically parses edited or uploaded invoice line items."""
+    """Node 3 (Invoice Parser): Structured JSON/GST multi-column extraction + math check."""
     inv_data = parse_invoice_document(state.get("invoice_text", ""), apply_tax=bool(state.get("apply_tax", False)))
-    tax_note = f" + 10% Tax (${inv_data['tax_amount']:,.2f})" if inv_data["tax_amount"] > 0 else ""
+    split = inv_data.get("tax_split") or {}
+    gst_parts = [f"{k.upper()}=${float(split.get(k, 0)):,.2f}" for k in ("cgst", "sgst", "igst") if float(split.get(k, 0) or 0) > 0]
+    if gst_parts:
+        tax_note = " + GST(" + ", ".join(gst_parts) + ")"
+    elif inv_data["tax_amount"] > 0:
+        tax_note = f" + 10% Tax (${inv_data['tax_amount']:,.2f})"
+    else:
+        tax_note = ""
+    hsn_list = inv_data.get("hsn_codes") or []
+    hsn_note = f" | HSN/SAC: {','.join(hsn_list[:3])}" if hsn_list else ""
+    gstin_note = f" | GSTIN: {inv_data['vendor_gstin']}" if inv_data.get("vendor_gstin") else ""
     logs = [
-        _log("[STATE: ROUTING] -> Node 3: Invoice Parser"),
+        _log(f"[STATE: ROUTING] -> Node 3: Invoice Parser ({inv_data.get('parser_mode', 'Regex+GST')})"),
         _log(
             f"[EXTRACT] -> {inv_data['invoice_number']} | {len(inv_data['line_items'])} line item(s)"
-            f"{tax_note} | Billed Total: ${inv_data['billed_total']:,.2f}"
+            f"{tax_note}{hsn_note}{gstin_note} | Billed Total: ${inv_data['billed_total']:,.2f}"
         ),
     ]
     return {"invoice_data": inv_data, "step_logs": logs, "logs": logs}
@@ -1039,7 +1050,7 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
     extra_label = discrepancy["primary_extra_label"]
     chaos_hit = discrepancy["chaos_triggered"]
 
-    active_policies = state.get("policies") or load_policies()
+    active_policies = state["policies"] if state.get("policies") is not None else load_policies()
     sc = SCENARIOS.get(state.get("scenario_name", ""), {})
     gr_delivered = int(sc.get("gr_delivered_qty", 1) or 1)
     gr_expected = int(sc.get("gr_expected_qty", gr_delivered) or gr_delivered)
@@ -1136,20 +1147,51 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
 
     discrepancy["reason"] = reason
 
-    audit_receipt = log_audit_receipt({
-        "event": "OVERLORD_AUDIT",
-        "po_id": po_id,
-        "invoice_id": inv_id,
-        "scenario_name": state.get("scenario_name", ""),
-        "audit_mode": audit_mode,
-        "chaos_mode": chaos_hit,
-        "po_authorized": po_amt,
-        "invoice_billed": inv_amt,
-        "variance": variance,
-        "recovered": discrepancy["recovered"],
-        "policy_violations": policy_violations,
-        "status": "FLAGGED" if discrepancy["detected"] else "CLEARED",
-    })
+    active_cid = storage.normalize_client_id(
+        state.get("client_id") or _RUNTIME_STATE.get("active_client_id", storage.DEFAULT_CLIENT_ID)
+    )
+    scoped_db_path = (state.get("db_path") or "").strip() or None
+    persist_global = state.get("persist_to_global_ledger", active_cid == storage.DEFAULT_CLIENT_ID)
+    if active_cid != storage.DEFAULT_CLIENT_ID and "persist_to_global_ledger" not in state:
+        persist_global = False
+    try:
+        storage.insert_audit_run(
+            active_cid,
+            {
+                "po_id": po_id,
+                "invoice_id": inv_id,
+                "vendor": vendor,
+                "audit_mode": audit_mode,
+                "po_authorized": po_amt,
+                "invoice_billed": inv_amt,
+                "variance": variance,
+                "recovered": discrepancy["recovered"],
+                "status": "FLAGGED" if discrepancy["detected"] else "CLEARED",
+                "violations": policy_violations,
+            },
+            db_path=scoped_db_path,
+        )
+    except Exception as exc:
+        print(f"[OVERLORD STORAGE ERROR] Multi-client SQLite insert skipped: {type(exc).__name__}")
+
+    if persist_global:
+        audit_receipt = log_audit_receipt({
+            "event": "OVERLORD_AUDIT",
+            "client_id": active_cid,
+            "po_id": po_id,
+            "invoice_id": inv_id,
+            "scenario_name": state.get("scenario_name", ""),
+            "audit_mode": audit_mode,
+            "chaos_mode": chaos_hit,
+            "po_authorized": po_amt,
+            "invoice_billed": inv_amt,
+            "variance": variance,
+            "recovered": discrepancy["recovered"],
+            "policy_violations": policy_violations,
+            "status": "FLAGGED" if discrepancy["detected"] else "CLEARED",
+        }) or {}
+    else:
+        audit_receipt = {"audit_id": None}
 
     if discrepancy["detected"]:
         if chaos_hit and variance > 0:
@@ -1247,6 +1289,28 @@ def supervisor_node(state: OverlordState) -> dict[str, Any]:
             _log("[SUPERVISOR AGENT] Verifying Auditor's math..."),
             _log(f"[SUPERVISOR AGENT] {_fmt(inv_amt)} - {_fmt(po_amt)} = 0. Approved for UPI Settlement."),
         ]
+
+    inv_data = state.get("invoice_data") or {}
+    inv_tax = inv_data.get("tax_split") or {}
+    inv_math = inv_data.get("math_check") or {}
+    if float(inv_tax.get("total_tax", 0.0) or 0.0) > 0:
+        logs.append(
+            _log(
+                f"[SUPERVISOR AGENT] GST Split Verified: "
+                f"CGST=${float(inv_tax.get('cgst', 0.0)):,.2f}, "
+                f"SGST=${float(inv_tax.get('sgst', 0.0)):,.2f}, "
+                f"IGST=${float(inv_tax.get('igst', 0.0)):,.2f} "
+                f"(Total Tax=${float(inv_tax.get('total_tax', 0.0)):,.2f})."
+            )
+        )
+    if inv_math and inv_math.get("consistent") is False:
+        logs.append(
+            _log(
+                f"[SUPERVISOR AGENT] Math Guard Alert: line_sum + tax "
+                f"(${float(inv_math.get('expected_total', 0.0)):,.2f}) != "
+                f"extracted_total (${float(inv_math.get('extracted_total', 0.0)):,.2f})."
+            )
+        )
     return {"step_logs": logs, "logs": logs}
 
 
@@ -1282,8 +1346,8 @@ def _build_xai_fallback_reply(
 ) -> str:
     """Context-aware offline fallback if live Gemini is unavailable or times out."""
     msg = (user_message or "").strip().lower()
-    po_parsed = parse_po_document(po_text)
-    inv_parsed = parse_invoice_document(invoice_text)
+    po_parsed = parse_po_document(po_text, use_llm=False)
+    inv_parsed = parse_invoice_document(invoice_text, use_llm=False)
     po_id = po_parsed["po_number"]
     inv_id = inv_parsed["invoice_number"]
     po_amt = float(po_parsed["authorized_amount"])
@@ -1541,32 +1605,40 @@ def open_upi_checkout(audit_ctx: Any) -> tuple[Any, Any, Any, Any]:
 def simulate_payment_success(audit_ctx: Any) -> tuple[str, list[list[Any]], str]:
     """Mark payment successful regardless of scan status and seal ledger."""
     ctx = audit_ctx if isinstance(audit_ctx, dict) else {}
+    cid = _resolve_client_id(ctx.get("client_id"))
+    settlement_record = {
+        "event": "OVERLORD_AUDIT",
+        "po_id": ctx.get("po_id", "PO #8842"),
+        "invoice_id": ctx.get("inv_id", "INV-2024-001"),
+        "vendor": ctx.get("vendor_name", ""),
+        "audit_mode": "UPI Settlement",
+        "po_authorized": 500.00,
+        "invoice_billed": 500.00,
+        "variance": 0.00,
+        "recovered": 0.00,
+        "status": "PAID ($500.00)",
+        "violations": [],
+    }
     try:
-        log_audit_receipt({
-            "event": "OVERLORD_AUDIT",
-            "po_id": ctx.get("po_id", "PO #8842"),
-            "invoice_id": ctx.get("inv_id", "INV-2024-001"),
-            "audit_mode": "UPI Settlement",
-            "po_authorized": 500.00,
-            "invoice_billed": 500.00,
-            "variance": 0.00,
-            "recovered": 0.00,
-            "status": "PAID ($500.00)",
-        })
+        storage.insert_audit_run(cid, settlement_record)
+    except Exception:
+        pass
+    try:
+        log_audit_receipt(settlement_record)
     except Exception:
         pass
     try:
         gr.Info("Payment of $500.00 successful. Ledger updated.")
     except Exception:
         pass
-    rows, _ = build_ledger_rows_and_total()
+    rows, _ = build_ledger_rows_and_total(cid)
     banner = (
         '<div class="ov-dispatch-success">'
         '<div class="ov-dispatch-title">Payment of $500.00 successful. Ledger updated.</div>'
         '<div class="ov-dispatch-sub">UPI SETTLEMENT LOGGED // 9458175464@yesfam</div>'
         "</div>"
     )
-    return banner, rows, render_ledger_kpi_html()
+    return banner, rows, render_ledger_kpi_html(cid)
 
 
 def calculate_cfo_roi(monthly_invoices: float, avg_invoice_val: float, error_rate_pct: float) -> str:
@@ -2196,13 +2268,19 @@ def render_metrics_bar_html(
 
 
 def render_po_html_from_text(po_text: str, highlight: bool = False) -> str:
-    po = parse_po_document(po_text)
-    amt_str = f"${po['authorized_amount']:,.2f}"
+    po = parse_po_document(po_text, use_llm=False)
+    curr_sym = {"USD": "$", "INR": "₹", "EUR": "€", "GBP": "£"}.get(str(po.get("currency") or "USD"), "$")
+    amt_str = f"{curr_sym}{po['authorized_amount']:,.2f}"
     total_html = f'<span class="hl-ok">{amt_str}</span>' if highlight else amt_str
     rows_html = "".join(
-        f"<tr><td>{escape(i['description'])}</td><td class='num'>{i['qty']}</td><td class='num'>${i['amount']:,.2f}</td></tr>"
+        f"<tr><td>{escape(i['description'])}"
+        + (f" <span style='color:#94A3B8;font-size:11px;'>[HSN {escape(str(i['hsn_sac']))}]</span>" if i.get("hsn_sac") else "")
+        + f"</td><td class='num'>{i['qty']}</td><td class='num'>{curr_sym}{i['amount']:,.2f}</td></tr>"
         for i in po["line_items"]
     )
+    gst_meta = ""
+    if po.get("vendor_gstin"):
+        gst_meta = f"<div style='font-size:11px;color:#94A3B8;margin-bottom:6px;'>GSTIN: <code>{escape(str(po['vendor_gstin']))}</code></div>"
     return f"""
     <div class="ov-doc-shell">
       <div class="ov-doc-header">
@@ -2210,6 +2288,7 @@ def render_po_html_from_text(po_text: str, highlight: bool = False) -> str:
         <span class="ov-pill ov-pill--ok">{escape(po['po_number'])}</span>
       </div>
       <div class="ov-doc-body">
+        {gst_meta}
         <table class="ov-line-table">
           <thead><tr><th>Description</th><th class="num">Qty</th><th class="num">Total</th></tr></thead>
           <tbody>{rows_html}</tbody>
@@ -2229,7 +2308,8 @@ def render_invoice_html_from_text(
     flagged: bool = False,
     cleared: bool = False,
 ) -> str:
-    inv = parse_invoice_document(inv_text, apply_tax=apply_tax)
+    inv = parse_invoice_document(inv_text, apply_tax=apply_tax, use_llm=False)
+    curr_sym = {"USD": "$", "INR": "₹", "EUR": "€", "GBP": "£"}.get(str(inv.get("currency") or "USD"), "$")
     items = annotated_items if annotated_items is not None else [
         {**i, "flagged": False} for i in inv["line_items"]
     ]
@@ -2237,19 +2317,33 @@ def render_invoice_html_from_text(
     for i in items:
         is_item_flag = bool(i.get("flagged")) and flagged
         row_cls = ' class="ov-line-row--flagged"' if is_item_flag else ""
-        desc = f'<span class="hl-flag-pulse">{escape(i["description"])}</span>' if is_item_flag else escape(i["description"])
-        amt = f'<span class="hl-flag-pulse">${i["amount"]:,.2f}</span>' if is_item_flag else f'${i["amount"]:,.2f}'
+        hsn_tag = f" <span style='color:#94A3B8;font-size:11px;'>[HSN {escape(str(i['hsn_sac']))}]</span>" if i.get("hsn_sac") else ""
+        desc = (
+            f'<span class="hl-flag-pulse">{escape(i["description"])}</span>{hsn_tag}'
+            if is_item_flag
+            else f"{escape(i['description'])}{hsn_tag}"
+        )
+        amt = f'<span class="hl-flag-pulse">{curr_sym}{i["amount"]:,.2f}</span>' if is_item_flag else f'{curr_sym}{i["amount"]:,.2f}'
         rows_parts.append(f"<tr{row_cls}><td>{desc}</td><td class='num'>{i['qty']}</td><td class='num'>{amt}</td></tr>")
 
-    if inv["tax_amount"] > 0:
-        rows_parts.append(f"<tr><td>Calculated Tax (10%)</td><td class='num'>1</td><td class='num'>${inv['tax_amount']:,.2f}</td></tr>")
+    split = inv.get("tax_split") or {}
+    if float(split.get("total_tax", 0.0) or 0.0) > 0:
+        for tax_k in ("cgst", "sgst", "igst"):
+            tax_v = float(split.get(tax_k, 0.0) or 0.0)
+            if tax_v > 0:
+                rows_parts.append(f"<tr><td>{tax_k.upper()}</td><td class='num'>—</td><td class='num'>{curr_sym}{tax_v:,.2f}</td></tr>")
+    elif inv["tax_amount"] > 0:
+        rows_parts.append(f"<tr><td>Calculated Tax (10%)</td><td class='num'>1</td><td class='num'>{curr_sym}{inv['tax_amount']:,.2f}</td></tr>")
 
-    total_str = f"${inv['billed_total']:,.2f}"
+    total_str = f"{curr_sym}{inv['billed_total']:,.2f}"
     total_html = (
         f'<span class="hl-flag-pulse">{total_str}</span>'
         if flagged
         else (f'<span class="hl-ok">{total_str}</span>' if cleared else total_str)
     )
+    gst_meta = ""
+    if inv.get("vendor_gstin"):
+        gst_meta = f"<div style='font-size:11px;color:#94A3B8;margin-bottom:6px;'>GSTIN: <code>{escape(str(inv['vendor_gstin']))}</code></div>"
     tax_block = f'<pre class="ov-legal-extract">{escape(TAX_DOC_2024_8842_TEXT)}</pre>' if "4-Way" in (audit_mode or "") else ""
     pill = (
         '<span class="ov-pill ov-pill--alert">DISCREPANCY FLAGGED</span>'
@@ -2263,6 +2357,7 @@ def render_invoice_html_from_text(
         {pill}
       </div>
       <div class="ov-doc-body">
+        {gst_meta}
         <table class="ov-line-table">
           <thead><tr><th>Billed Line Item</th><th class="num">Qty</th><th class="num">Amount</th></tr></thead>
           <tbody>{"".join(rows_parts)}</tbody>
@@ -2392,12 +2487,99 @@ def render_agent_framework_html() -> str:
     )
 
 
-def render_ledger_kpi_html() -> str:
-    rows, total = build_ledger_rows_and_total()
+def _esc_html(value: Any) -> str:
     return (
-        '<div class="ov-dispatch-success" style="display:flex;justify-content:space-between;align-items:center;">'
-        f'<span class="ov-dispatch-title">AUDITED TRANSACTIONS: {len(rows)}</span>'
-        f'<span class="ov-dispatch-title" style="color:#34D399;">CUMULATIVE LEAKAGE BLOCKED: ${total:,.2f}</span>'
+        str(value)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _currency_sym(currency: str | None) -> str:
+    code = (currency or "USD").upper()
+    return {"USD": "$", "INR": "INR ", "EUR": "EUR ", "GBP": "GBP "}.get(code, f"{code} ")
+
+
+def _resolve_client_id(client_id: str | None = None) -> str:
+    raw = (client_id or "").strip()
+    if raw:
+        if storage.get_client(raw) is not None:
+            return raw
+        return storage.normalize_client_id(raw)
+    return str(_RUNTIME_STATE.get("active_client_id") or storage.DEFAULT_CLIENT_ID)
+
+
+def _using_custom_policy_file() -> bool:
+    if os.environ.get("OVERLORD_POLICIES_FILE", "").strip():
+        return True
+    try:
+        return Path(policy_engine.POLICY_FILE).resolve() != _DEFAULT_POLICY_PATH
+    except Exception:
+        return str(policy_engine.POLICY_FILE) != str(_DEFAULT_POLICY_PATH)
+
+
+def _active_policies_for_client(client_id: str | None = None) -> dict[str, Any]:
+    cid = _resolve_client_id(client_id)
+    if cid == storage.DEFAULT_CLIENT_ID:
+        return load_policies()
+    return storage.get_client_policies(cid)
+
+
+def _save_client_and_sync_disk(
+    client_id: str | None,
+    config: dict[str, Any] | list[dict[str, Any]],
+    source: str = "ui-config-editor",
+) -> dict[str, Any]:
+    cid = _resolve_client_id(client_id)
+    if cid == storage.DEFAULT_CLIENT_ID:
+        if _using_custom_policy_file():
+            return save_policies(config, source=source)
+        saved = storage.save_client_policies(cid, config)
+        try:
+            save_policies(saved, source=source)
+        except Exception:
+            pass
+        return saved
+    return storage.save_client_policies(cid, config)
+
+
+def _client_dropdown_choices() -> list[tuple[str, str]]:
+    clients = storage.list_clients()
+    if not clients:
+        return [("Default Demo Company (USD)", storage.DEFAULT_CLIENT_ID)]
+    return [
+        (f"{c['name']} ({c.get('currency', 'USD')})", c["client_id"])
+        for c in clients
+    ]
+
+
+def render_ledger_kpi_html(client_id: str | None = None) -> str:
+    cid = _resolve_client_id(client_id)
+    client_meta = storage.get_client(cid) or {"name": cid, "currency": "USD"}
+    client_label = _esc_html(client_meta.get("name") or cid)
+    sym = _currency_sym(client_meta.get("currency"))
+    rows, total = build_ledger_rows_and_total(cid)
+    return (
+        '<div class="ov-dispatch-success" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">'
+        f'<span class="ov-dispatch-title">CLIENT: {client_label} · TRANSACTIONS: {len(rows)}</span>'
+        f'<span class="ov-dispatch-title" style="color:#34D399;">CUMULATIVE LEAKAGE BLOCKED: {sym}{total:,.2f}</span>'
+        "</div>"
+    )
+
+
+def render_batch_client_banner_html(client_id: str | None = None) -> str:
+    cid = _resolve_client_id(client_id)
+    client_meta = storage.get_client(cid) or {"name": cid, "currency": "USD"}
+    rules = _extract_policy_rules(_active_policies_for_client(cid))
+    active_rules = sum(1 for r in rules if r.get("active", True))
+    return (
+        '<div class="ov-storage-banner" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">'
+        f'<span><strong>BATCH WORKSPACE:</strong> {_esc_html(client_meta.get("name") or cid)} '
+        f'(<code>{_esc_html(cid)}</code> · {_esc_html(client_meta.get("currency", "USD"))})</span>'
+        f'<span style="color:#34D399;font-family:\'JetBrains Mono\',monospace;">'
+        f'{active_rules} ACTIVE POLICY RULE(S)</span>'
         "</div>"
     )
 
@@ -2409,6 +2591,7 @@ def render_ledger_kpi_html() -> str:
 _RUNTIME_STATE = {
     "chaos_mode": False,
     "llm_backend": "Auto (Gemini → Local Ollama)",
+    "active_client_id": storage.DEFAULT_CLIENT_ID,
 }
 
 
@@ -2430,6 +2613,7 @@ def run_audit(
     apply_tax: bool = False,
     custom_rule_text: str = "",
     custom_rule_file: Any = None,
+    client_id: str | None = None,
     policies: dict[str, Any] | list[dict[str, Any]] | None = None,
 ) -> Generator[tuple[Any, ...], None, None]:
     """Execute the 5-Node LangGraph StateGraph against live/edited PO, GR, and Invoice inputs."""
@@ -2437,7 +2621,10 @@ def run_audit(
     live_po_text = (po_text_input or "").strip() or sc["po_text"]
     live_inv_text = (inv_text_input or "").strip() or sc["inv_text"]
     custom_rule = _extract_custom_rule(custom_rule_text, custom_rule_file)
-    active_policies = policies if policies is not None else load_policies()
+    active_cid = _resolve_client_id(client_id)
+    if client_id:
+        _RUNTIME_STATE["active_client_id"] = active_cid
+    active_policies = policies if policies is not None else _active_policies_for_client(active_cid)
     active_rules = active_policies.get("rules", []) if isinstance(active_policies, dict) else (active_policies or [])
     init_logs: list[str] = []
     if custom_rule:
@@ -2459,8 +2646,8 @@ def run_audit(
         [],
         '<div class="ov-dispatch-idle">API DISPATCH STANDBY // Audit in progress</div>',
         gr.update(value="Send Dispute to Vendor"),
-        build_ledger_rows_and_total()[0],
-        render_ledger_kpi_html(),
+        build_ledger_rows_and_total(active_cid)[0],
+        render_ledger_kpi_html(active_cid),
         gr_image or DEFAULT_GR_IMAGE_PATH,
         "",
     )
@@ -2484,6 +2671,7 @@ def run_audit(
         "policies": active_policies,
         "policy_violations": [],
         "audit_id": None,
+        "client_id": active_cid,
         "step_logs": [],
         "logs": [],
     }
@@ -2545,6 +2733,7 @@ def run_audit(
                         "po_id": po_data.get("po_number", sc["po_id"]),
                         "inv_id": inv_data.get("invoice_number", sc["inv_id"]),
                         "vendor": po_data.get("vendor", sc["vendor"]),
+                        "client_id": active_cid,
                         "vendor_name": po_data.get("vendor", sc["vendor"]),
                         "audit_mode": audit_mode,
                         "scenario_name": scenario_name,
@@ -2587,7 +2776,7 @@ def run_audit(
                         if is_done
                         else []
                     )
-                    ledger_rows, _ = build_ledger_rows_and_total()
+                    ledger_rows, _ = build_ledger_rows_and_total(active_cid)
                     active_gr_img = gr_data.get("image_path") or gr_image or DEFAULT_GR_IMAGE_PATH
                     variance_disp = (
                         f"+${variance:,.2f}"
@@ -2647,7 +2836,7 @@ def run_audit(
                         '<div class="ov-dispatch-idle">API DISPATCH STANDBY // Ready to execute dispute</div>',
                         gr.update(value="Send Dispute to Vendor"),
                         ledger_rows,
-                        render_ledger_kpi_html(),
+                        render_ledger_kpi_html(active_cid),
                         active_gr_img,
                         render_hot_swap_alert_html(
                             custom_rule=custom_rule,
@@ -2658,7 +2847,7 @@ def run_audit(
                     yield last_payload
     except Exception as exc:
         cumulative_logs.append(f"[{_ts()}] [SAFEGUARD] :: Recovered from exception: {exc}")
-        ledger_rows, _ = build_ledger_rows_and_total()
+        ledger_rows, _ = build_ledger_rows_and_total(active_cid)
         yield (
             gr.update(interactive=True, value="Execute 3-Way Match"),
             render_topbar_html(recovered_amount=0.0, flash=False),
@@ -2674,7 +2863,7 @@ def run_audit(
             '<div class="ov-dispatch-idle">API DISPATCH STANDBY // Safe recovery complete</div>',
             gr.update(value="Send Dispute to Vendor"),
             ledger_rows,
-            render_ledger_kpi_html(),
+            render_ledger_kpi_html(active_cid),
             gr_image or DEFAULT_GR_IMAGE_PATH,
             "",
         )
@@ -2683,24 +2872,44 @@ def run_audit(
             yield (gr.update(interactive=True, value="Execute 3-Way Match"), *last_payload[1:])
 
 
-def _extract_policy_rules(policies: dict[str, Any] | list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+def _client_id_from_audit_args(audit_args: tuple[Any, ...]) -> str:
+    if len(audit_args) >= 10 and audit_args[9]:
+        return _resolve_client_id(str(audit_args[9]))
+    return _resolve_client_id(None)
+
+
+def _extract_policy_rules(
+    policies: dict[str, Any] | list[dict[str, Any]] | None,
+    client_id: str | None = None,
+) -> list[dict[str, Any]]:
     if policies is None:
-        loaded = load_policies()
+        loaded = _active_policies_for_client(client_id)
         return loaded.get("rules", []) if isinstance(loaded, dict) else list(loaded)
     if isinstance(policies, dict):
         return list(policies.get("rules", []))
     return list(policies)
 
 
-def _format_policy_status_md(policies: dict[str, Any] | list[dict[str, Any]] | None = None) -> str:
-    """Format a concise live summary of the active rules loaded from policies.json."""
-    rules = _extract_policy_rules(policies)
+def _format_policy_status_md(
+    policies: dict[str, Any] | list[dict[str, Any]] | None = None,
+    client_id: str | None = None,
+) -> str:
+    """Format a concise live summary of the active rules for the active client workspace."""
+    cid = _resolve_client_id(client_id)
+    rules = _extract_policy_rules(policies, client_id=cid)
     active_count = sum(1 for r in rules if r.get("active", True))
     tags = ", ".join(f"`{r.get('rule_id') or r.get('id') or 'POL'}`" for r in rules[:8])
     if len(rules) > 8:
         tags += f" (+{len(rules) - 8} more)"
     suffix = f" — {tags}" if tags else ""
-    return f"**Live Policy Engine:** `{active_count}` active / `{len(rules)}` total rule(s) in `policies.json`{suffix}"
+    client_meta = storage.get_client(cid) or {"name": cid}
+    client_name = client_meta.get("name") or cid
+    scope = (
+        f"`policies.json` (`{client_name}`)"
+        if cid == storage.DEFAULT_CLIENT_ID
+        else f"client `{client_name}` (`{cid}`)"
+    )
+    return f"**Live Policy Engine:** `{active_count}` active / `{len(rules)}` total rule(s) in {scope}{suffix}"
 
 
 def _next_policy_id(policies: dict[str, Any] | list[dict[str, Any]]) -> str:
@@ -2806,13 +3015,14 @@ def add_rule_and_reaudit(
     r_act: str,
     *audit_args: Any,
 ) -> Generator[tuple[Any, ...], None, None]:
-    """Persist a new Quick Rule Builder rule to policies.json and stream a live re-audit."""
+    """Persist a new Quick Rule Builder rule for the active client and stream a live re-audit."""
     ok, parsed_val, err_msg = _parse_rule_value(str(r_op or ""), r_val)
     if not ok:
         yield (gr.update(), f"⚠️ **Rule Validation Error:** {err_msg}", *([gr.update()] * AUDIT_OUTPUT_COUNT))
         return
 
-    config = load_policies()
+    cid = _client_id_from_audit_args(audit_args)
+    config = _active_policies_for_client(cid)
     rules = list(config.get("rules", []))
     next_id = next_policy_id(rules)
     rule_name = (r_name or "").strip() or f"{r_field} {r_op} {parsed_val}"
@@ -2827,14 +3037,14 @@ def add_rule_and_reaudit(
         "active": True,
     }
     config["rules"] = rules + [new_rule]
-    saved = save_policies(config, source="ui-quick-builder")
+    saved = _save_client_and_sync_disk(cid, config, source="ui-quick-builder")
 
     updated_json = json.dumps(saved, indent=2, ensure_ascii=False)
     active_count = sum(1 for r in saved["rules"] if r.get("active", True))
     banner = (
         f"✅ **Hot-Swapped Rule `{next_id}` (`{rule_name}`):** "
         f"`{new_rule['field']} {new_rule['operator']} {parsed_val}` → `{new_rule['action']}` "
-        f"| `{active_count}` active / `{len(saved['rules'])}` total rule(s) in `policies.json`."
+        f"| `{active_count}` active / `{len(saved['rules'])}` total rule(s) in `{cid}` (`policies.json`)."
     )
     for frame in run_audit(*audit_args, policies=saved):
         yield (updated_json, banner, *frame)
@@ -2845,7 +3055,7 @@ def hotswap_config_and_reaudit(
     uploaded_policy_file: Any = None,
     *audit_args: Any,
 ) -> Generator[tuple[Any, ...], None, None]:
-    """Parse JSON/YAML policy config, persist to policies.json, and stream a live re-audit."""
+    """Parse JSON/YAML policy config, persist for the active client, and stream a live re-audit."""
     source_text = (raw_policy_text or "").strip()
     filename: str | None = None
     if not source_text and uploaded_policy_file:
@@ -2872,12 +3082,13 @@ def hotswap_config_and_reaudit(
         )
         return
 
-    saved = save_policies(config, source="ui-config-editor")
+    cid = _client_id_from_audit_args(audit_args)
+    saved = _save_client_and_sync_disk(cid, config, source="ui-config-editor")
     updated_json = json.dumps(saved, indent=2, ensure_ascii=False)
     active_count = sum(1 for r in saved["rules"] if r.get("active", True))
     banner = (
-        f"✅ **Hot-Swapped Policy Config:** Validated `{len(saved['rules'])}` rule(s) and saved atomically to `policies.json` "
-        f"(`{active_count}` active / `{len(saved['rules'])}` total)."
+        f"✅ **Hot-Swapped Policy Config:** Validated `{len(saved['rules'])}` rule(s) for `{cid}` "
+        f"and persisted to `policies.json` (`{active_count}` active / `{len(saved['rules'])}` total)."
     )
     for frame in run_audit(*audit_args, policies=saved):
         yield (updated_json, banner, *frame)
@@ -2898,7 +3109,8 @@ def hot_swap_config_and_reaudit(
             source_text = path.read_text(encoding="utf-8", errors="replace")
     try:
         config = parse_policy_config(source_text, filename)
-        saved = save_policies(config, source="ui-config-editor")
+        cid = _client_id_from_audit_args(audit_args)
+        saved = _save_client_and_sync_disk(cid, config, source="ui-config-editor")
     except Exception as exc:
         yield _policy_error_outputs(str(exc))
         return
@@ -2909,9 +3121,10 @@ def hot_swap_config_and_reaudit(
 
 def reset_policies_and_reaudit(*audit_args: Any) -> Generator[tuple[Any, ...], None, None]:
     """Restore the default POL-001 & POL-002 policy rules and stream a live re-audit."""
-    saved = save_policies(DEFAULT_POLICIES, source="ui-reset-defaults")
+    cid = _client_id_from_audit_args(audit_args)
+    saved = _save_client_and_sync_disk(cid, DEFAULT_POLICIES, source="ui-reset-defaults")
     updated_json = json.dumps(saved, indent=2, ensure_ascii=False)
-    banner = "✅ **Policies Reset:** Restored default rules `POL-001` & `POL-002` in `policies.json`."
+    banner = f"✅ **Policies Reset:** Restored default rules `POL-001` & `POL-002` for `{cid}` (`policies.json`)."
     for frame in run_audit(*audit_args, policies=saved):
         yield (updated_json, banner, *frame)
 
@@ -2931,7 +3144,8 @@ def handle_export_executive_brief(
         except Exception:
             pass
         return None, "⚠️ **No Audit Executed:** Run **Execute 3-Way Match** first to generate an Executive Brief."
-    ledger_rows, cumulative_recovered = build_ledger_rows_and_total()
+    cid = _resolve_client_id(ctx.get("client_id"))
+    ledger_rows, cumulative_recovered = build_ledger_rows_and_total(cid)
     file_path, md_preview = export_executive_brief(
         audit_ctx,
         export_format=export_format,
@@ -2961,7 +3175,8 @@ def export_executive_boardroom_brief(
     if not ctx.get("executed"):
         return None, "❌ Run an audit to completion before exporting the executive brief.", ""
     try:
-        ledger_rows, cumulative_recovered = build_ledger_rows_and_total()
+        cid = _resolve_client_id(ctx.get("client_id"))
+        ledger_rows, cumulative_recovered = build_ledger_rows_and_total(cid)
         from executive_brief import build_brief_data, render_brief_csv, render_brief_markdown, write_brief_pdf
 
         brief = build_brief_data(
@@ -3058,7 +3273,8 @@ def apply_approved_improvement_draft(editor_text: str, *audit_args: Any) -> Gene
     """Activate the human-reviewed editor draft, persist a revision, and re-run audit."""
     try:
         config = parse_policy_config(editor_text or "")
-        saved = save_policies(config, source="human-approved-improvement")
+        cid = _client_id_from_audit_args(audit_args)
+        saved = _save_client_and_sync_disk(cid, config, source="human-approved-improvement")
     except Exception as exc:
         yield (
             editor_text or "",
@@ -3070,6 +3286,319 @@ def apply_approved_improvement_draft(editor_text: str, *audit_args: Any) -> Gene
     banner = "✅ **Approved Draft Activated:** Human-reviewed improvement draft persisted and re-audited."
     for frame in run_audit(*audit_args, policies=saved):
         yield (updated_json, banner, *frame)
+
+
+def on_client_change(selected_client_id: str | None) -> tuple[Any, ...]:
+    """Switch active client workspace and reload scoped policies and Compliance Ledger."""
+    cid = _resolve_client_id(selected_client_id)
+    _RUNTIME_STATE["active_client_id"] = cid
+    pol = _active_policies_for_client(cid)
+    editor_text = json.dumps(pol, indent=2, ensure_ascii=False)
+    status_md = _format_policy_status_md(pol, client_id=cid)
+    rows, _ = build_ledger_rows_and_total(cid)
+    client_meta = storage.get_client(cid) or {"name": cid, "currency": "USD"}
+    banner_md = f"Active workspace: **{client_meta.get('name', cid)}** (`{cid}` · `{client_meta.get('currency', 'USD')}`)"
+    return (
+        editor_text,
+        status_md,
+        rows,
+        render_ledger_kpi_html(cid),
+        render_batch_client_banner_html(cid),
+        banner_md,
+        render_storage_status_html(),
+    )
+
+
+def on_create_client(client_name: str, currency: str = "USD") -> tuple[Any, ...]:
+    """Create a new isolated client workspace and switch UI components to it."""
+    clean_name = (client_name or "").strip()
+    if not clean_name:
+        return (
+            gr.update(),
+            "⚠️ Enter a client name to create a workspace.",
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+        )
+    cid = storage.normalize_client_id(clean_name)
+    created = storage.upsert_client(cid, clean_name, (currency or "USD").strip().upper() or "USD")
+    cid = created["client_id"]
+    _RUNTIME_STATE["active_client_id"] = cid
+    pol = _active_policies_for_client(cid)
+    rows, _ = build_ledger_rows_and_total(cid)
+    return (
+        gr.update(choices=_client_dropdown_choices(), value=cid),
+        f"✅ Workspace active: **{created['name']}** (`{cid}` · `{created['currency']}`)",
+        json.dumps(pol, indent=2, ensure_ascii=False),
+        _format_policy_status_md(pol, client_id=cid),
+        rows,
+        render_ledger_kpi_html(cid),
+        render_batch_client_banner_html(cid),
+        render_storage_status_html(),
+    )
+
+
+def _render_batch_kpi_html(batch_result: dict[str, Any] | None) -> str:
+    if not batch_result:
+        return (
+            '<div class="ov-dispatch-idle">'
+            "BATCH STANDBY // Upload PO & Invoice PDFs, TXTs, or a ZIP archive and click Run Batch Audit."
+            "</div>"
+        )
+    kpis = batch_result.get("kpis") or {}
+    sym = _currency_sym(batch_result.get("currency"))
+    client_name = _esc_html(batch_result.get("client_name") or batch_result.get("client_id") or "Default")
+    flagged = int(kpis.get("flagged_count", 0))
+    total_pairs = int(kpis.get("total_pairs_audited", 0))
+    cleared = int(kpis.get("cleared_count", 0))
+    blocked = float(kpis.get("total_leakage_blocked", 0.0))
+    annual = float(kpis.get("estimated_annualized_savings", 0.0))
+    billed = float(kpis.get("total_invoice_billed", 0.0))
+    authorized = float(kpis.get("total_po_authorized", 0.0))
+    banner_cls = "ov-dispatch-success" if blocked > 0 or flagged == 0 else "ov-dispatch-idle"
+    return (
+        f'<div class="{banner_cls}" style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;">'
+        f'<span class="ov-dispatch-title">CLIENT: {client_name} · PAIRS: {total_pairs} ({flagged} FLAGGED / {cleared} CLEARED)</span>'
+        f'<span class="ov-dispatch-title" style="color:#94A3B8;">PO: {sym}{authorized:,.2f} vs BILLED: {sym}{billed:,.2f}</span>'
+        f'<span class="ov-dispatch-title" style="color:#34D399;">BLOCKED: {sym}{blocked:,.2f} · EST. ANNUALIZED: {sym}{annual:,.2f}</span>'
+        "</div>"
+    )
+
+
+def handle_run_batch_audit(
+    po_files: Any,
+    inv_files: Any,
+    client_id: str | None,
+    batch_audit_mode: str = "3-Way Match",
+    batch_apply_tax: bool = False,
+    chaos_enabled: bool = False,
+    llm_backend: str = "Auto (Gemini → Local Ollama)",
+) -> tuple[Any, ...]:
+    """Execute batch reconciliation across uploaded PO/Invoice documents for the active client."""
+    if not po_files and not inv_files:
+        return (
+            None,
+            '<div class="ov-dispatch-idle">BATCH STANDBY // Upload one or more PO or Invoice PDF, TXT, or ZIP files first.</div>',
+            [],
+            "⚠️ **Upload Required:** Drop one or more PO or Invoice `.pdf`, `.txt`, or `.zip` files to run a batch audit.",
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            None,
+        )
+    cid = _resolve_client_id(client_id)
+    active_policies = _active_policies_for_client(cid)
+    try:
+        result = batch_runner.run_batch_audit(
+            po_files=po_files,
+            inv_files=inv_files,
+            client_id=cid,
+            audit_mode=batch_audit_mode or "3-Way Match",
+            apply_tax=bool(batch_apply_tax),
+            chaos_mode=bool(chaos_enabled),
+            llm_backend=llm_backend or "Auto (Gemini → Local Ollama)",
+            policies=active_policies,
+        )
+        rows, _ = build_ledger_rows_and_total(cid)
+        try:
+            gr.Info(
+                f"Batch audit complete: {result['kpis']['total_pairs_audited']} pair(s), "
+                f"{result['kpis']['flagged_count']} flagged."
+            )
+        except Exception:
+            pass
+        return (
+            result,
+            _render_batch_kpi_html(result),
+            result.get("table_rows", []),
+            result.get("brief_preview_md", ""),
+            rows,
+            render_ledger_kpi_html(cid),
+            render_storage_status_html(),
+            None,
+        )
+    except Exception as exc:
+        return (
+            None,
+            f'<div class="ov-dispatch-idle">BATCH ERROR // {_esc_html(str(exc))}</div>',
+            [],
+            f"❌ **Batch Audit Error:** {escape(str(exc))}",
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            None,
+        )
+
+
+def handle_export_batch_brief(batch_result: Any, export_format: str = "PDF") -> tuple[str | None, str]:
+    """Generate and return the consolidated Multi-Invoice Client Executive Brief (PDF, CSV, or MD)."""
+    if not isinstance(batch_result, dict) or not batch_result.get("summary_rows"):
+        return None, "⚠️ **No Batch Executed:** Run **🚀 Run Batch Audit** before exporting a Consolidated Client Brief."
+    try:
+        file_path, preview = export_batch_executive_brief(
+            batch_result,
+            export_format=export_format or "PDF",
+            export_dir=CERT_EXPORT_DIR,
+        )
+        try:
+            gr.Info(f"Exported Consolidated Brief: {os.path.basename(file_path)}")
+        except Exception:
+            pass
+        return file_path, preview
+    except Exception as exc:
+        return None, f"❌ **Export Failed:** {escape(str(exc))}"
+
+
+def _watcher_source_key(label: str | None) -> str:
+    low = (label or "").lower()
+    if "gmail" in low or "imap" in low:
+        return "gmail"
+    if "api" in low:
+        return "drive"
+    return "folder"
+
+
+def _render_watcher_status_md(client_id: str | None = None, note: str = "") -> str:
+    cid = _resolve_client_id(client_id)
+    folder = inbox_watcher.client_inbox_dir(cid)
+    cfg = storage.get_watcher_config(cid) or {}
+    running = _INBOX_WATCHER.is_running()
+    state_lbl = "ACTIVE (30s poll)" if running or cfg.get("enabled") else "STANDBY"
+    detail = note or cfg.get("last_status") or "Drop `.pdf`, `.txt`, `.zip`, or scanned bill `.png`/`.jpg` into this client inbox folder."
+    return (
+        f"**Watcher State:** `{state_lbl}` | **Client Inbox:** `{folder}`  \n"
+        f"**Last Activity:** {detail}"
+    )
+
+
+def handle_scan_client_inbox(
+    client_id: str | None,
+    source_label: str,
+    path_or_drive_id: str,
+    gmail_filter: str,
+    batch_audit_mode: str = "3-Way Match",
+    batch_apply_tax: bool = False,
+    chaos_enabled: bool = False,
+    llm_backend: str = "Auto (Gemini → Local Ollama)",
+) -> tuple[Any, ...]:
+    """Poll the client's Drive/Local inbox or Gmail IMAP once and run batch audit if files arrived."""
+    cid = _resolve_client_id(client_id)
+    src_key = _watcher_source_key(source_label)
+    raw_ref = (path_or_drive_id or "").strip()
+    watch_dir = raw_ref if (src_key == "folder" and raw_ref) else None
+    drive_id = raw_ref if src_key == "drive" else ""
+
+    try:
+        scan = inbox_watcher.scan_client_inbox_once(
+            cid,
+            source_type=src_key,
+            watch_dir=watch_dir,
+            export_dir=CERT_EXPORT_DIR,
+            drive_folder_id=drive_id,
+            gmail_subject_filter=(gmail_filter or "INVOICE OR PO").strip(),
+            audit_mode=batch_audit_mode or "3-Way Match",
+            apply_tax=bool(batch_apply_tax),
+            chaos_mode=bool(chaos_enabled),
+            llm_backend=llm_backend or "Auto (Gemini → Local Ollama)",
+        )
+        rows, _ = build_ledger_rows_and_total(cid)
+        batch_result = scan.get("batch_result")
+        status_md = _render_watcher_status_md(cid, note=scan.get("status_message", ""))
+        if not batch_result:
+            return (
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                rows,
+                render_ledger_kpi_html(cid),
+                render_storage_status_html(),
+                None,
+                status_md,
+            )
+        return (
+            batch_result,
+            _render_batch_kpi_html(batch_result),
+            batch_result.get("table_rows", []),
+            batch_result.get("brief_preview_md", ""),
+            rows,
+            render_ledger_kpi_html(cid),
+            render_storage_status_html(),
+            scan.get("csv_path") or scan.get("pdf_path"),
+            status_md,
+        )
+    except Exception as exc:
+        return (
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            None,
+            _render_watcher_status_md(cid, note=f"⚠️ Watcher error: {exc}"),
+        )
+
+
+def handle_toggle_inbox_watcher(
+    client_id: str | None,
+    source_label: str,
+    path_or_drive_id: str,
+    gmail_filter: str,
+) -> tuple[Any, str]:
+    """Start or stop background inbox polling for the active client workspace."""
+    cid = _resolve_client_id(client_id)
+    src_key = _watcher_source_key(source_label)
+    raw_ref = (path_or_drive_id or "").strip()
+    folder = Path(raw_ref) if (src_key == "folder" and raw_ref) else inbox_watcher.client_inbox_dir(cid)
+    folder.mkdir(parents=True, exist_ok=True)
+    drive_id = raw_ref if src_key == "drive" else ""
+
+    if _INBOX_WATCHER.is_running():
+        _INBOX_WATCHER.stop()
+        storage.upsert_watcher_config(
+            cid,
+            source_type=src_key,
+            watch_path=str(folder),
+            drive_folder_id=drive_id,
+            gmail_subject_filter=(gmail_filter or "INVOICE OR PO").strip(),
+            enabled=False,
+        )
+        return gr.update(value="▶ Start Auto-Watch (30s)"), _render_watcher_status_md(cid, note="Auto-watch stopped.")
+
+    storage.upsert_watcher_config(
+        cid,
+        source_type=src_key,
+        watch_path=str(folder),
+        drive_folder_id=drive_id,
+        gmail_subject_filter=(gmail_filter or "INVOICE OR PO").strip(),
+        enabled=True,
+    )
+    _INBOX_WATCHER.start(poll_interval_s=30.0)
+    return gr.update(value="⏹ Stop Auto-Watch"), _render_watcher_status_md(
+        cid,
+        note=f"Background watcher active (every 30s) on `{folder}`.",
+    )
+
+
+def _on_demo_load() -> tuple[Any, ...]:
+    """Initialize sidebar client workspace, policy editor, ledger, and batch banner on page load."""
+    cid = _resolve_client_id(None)
+    pol = _active_policies_for_client(cid)
+    rows, _ = build_ledger_rows_and_total(cid)
+    return (
+        gr.update(choices=_client_dropdown_choices(), value=cid),
+        json.dumps(pol, indent=2, ensure_ascii=False),
+        _format_policy_status_md(pol, client_id=cid),
+        render_storage_status_html(),
+        rows,
+        render_ledger_kpi_html(cid),
+        render_batch_client_banner_html(cid),
+    )
 
 
 # ==============================================================================
@@ -3091,6 +3620,29 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                 "</div>"
             )
             storage_status_html = gr.HTML(value=render_storage_status_html())
+            client_selector = gr.Dropdown(
+                label="Client Workspace",
+                choices=_client_dropdown_choices(),
+                value=storage.DEFAULT_CLIENT_ID,
+                interactive=True,
+            )
+            with gr.Accordion("+ New Client Workspace", open=False):
+                new_client_name = gr.Textbox(
+                    label="Client Name",
+                    placeholder="e.g., Acme Corp",
+                    lines=1,
+                )
+                new_client_currency = gr.Dropdown(
+                    label="Currency",
+                    choices=["USD", "INR", "EUR", "GBP"],
+                    value="USD",
+                    interactive=True,
+                )
+                create_client_btn = gr.Button("Create & Switch Client", elem_classes=["ov-quick-btn"])
+                client_create_status = gr.Markdown(
+                    value="",
+                    elem_classes=["ov-policy-status"],
+                )
             scenario_selector = gr.Dropdown(label="Demo Scenario", choices=list(SCENARIOS.keys()), value=DEFAULT_SCENARIO, interactive=True)
             llm_engine_selector = gr.Dropdown(
                 label="LLM Engine",
@@ -3120,7 +3672,7 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
             with gr.Column(elem_classes=["ov-chaos-wrap"]):
                 chaos_mode = gr.Checkbox(label="Chaos Mode", value=False, info="Injects adversarial Gemini Vision GR failures")
             run_btn = gr.Button("Execute 3-Way Match", elem_classes=["ov-exec-btn"])
-            gr.HTML('<div class="ov-sidebar-footer">TRACK&nbsp;&nbsp;&nbsp;PS-BA1<br>PARSER&nbsp;&nbsp;PYMUPDF + REGEX<br>VISION&nbsp;&nbsp;PIL + GEMINI 3.5<br>LEDGER&nbsp;&nbsp;SQLITE/PG + JSONL</div>')
+            gr.HTML('<div class="ov-sidebar-footer">TRACK&nbsp;&nbsp;&nbsp;PS-BA1<br>PARSER&nbsp;&nbsp;GEMINI JSON+GST<br>VISION&nbsp;&nbsp;PIL + GEMINI 3.5<br>LEDGER&nbsp;&nbsp;SQLITE/PG + WATCHER</div>')
 
         with gr.Column(scale=5, elem_classes=["ov-main"]):
             topbar_html = gr.HTML(value=render_topbar_html(recovered_amount=0.0, flash=False))
@@ -3133,7 +3685,11 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                         with gr.Tab("XAI Diff View"):
                             po_html = gr.HTML(value=render_po_html_from_text(SCENARIOS[DEFAULT_SCENARIO]["po_text"], highlight=False))
                         with gr.Tab("Edit / Upload PDF"):
-                            po_upload = gr.File(label="Upload PO (.pdf / .txt)", file_types=[".pdf", ".txt"], type="filepath")
+                            po_upload = gr.File(
+                                label="Upload PO (.pdf, .txt, or bill scan)",
+                                file_types=[".pdf", ".txt", ".png", ".jpg", ".jpeg", ".webp"],
+                                type="filepath",
+                            )
                             po_text_box = gr.Textbox(label="Purchase Order Text", value=SCENARIOS[DEFAULT_SCENARIO]["po_text"], lines=11, elem_classes=["ov-doc-editor"])
 
                 with gr.Column(scale=1, elem_classes=["overlord-panel-col"]):
@@ -3146,7 +3702,11 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                         with gr.Tab("XAI Diff View"):
                             invoice_html = gr.HTML(value=render_invoice_html_from_text(SCENARIOS[DEFAULT_SCENARIO]["inv_text"], "3-Way Match", flagged=False))
                         with gr.Tab("Edit / Upload PDF"):
-                            inv_upload = gr.File(label="Upload Invoice (.pdf / .txt)", file_types=[".pdf", ".txt"], type="filepath")
+                            inv_upload = gr.File(
+                                label="Upload Invoice (.pdf, .txt, or bill scan)",
+                                file_types=[".pdf", ".txt", ".png", ".jpg", ".jpeg", ".webp"],
+                                type="filepath",
+                            )
                             inv_text_box = gr.Textbox(label="Vendor Invoice Text", value=SCENARIOS[DEFAULT_SCENARIO]["inv_text"], lines=11, elem_classes=["ov-doc-editor"])
 
             # Bottom Workspace Tabs: Live Audit & XAI Copilot | Compliance Ledger & Export
@@ -3263,7 +3823,7 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                                     )
                             with gr.Tab("Raw JSON / YAML Config"):
                                 policy_editor = gr.Code(
-                                    value=json.dumps(load_policies(), indent=2),
+                                    value=json.dumps(_active_policies_for_client(), indent=2),
                                     language="json",
                                     label="Live Policy Rules (JSON / YAML)",
                                     lines=10,
@@ -3301,6 +3861,115 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                         export_cert_btn = gr.Button("Export Audit Certificate (JSON)", elem_classes=["ov-quick-btn"], scale=1)
                         cert_file_out = gr.File(label="Download Audit Certificate", scale=2)
 
+                with gr.Tab("Batch Leakage Audit (Client Mode)"):
+                    batch_state = gr.State(None)
+                    batch_client_banner_html = gr.HTML(value=render_batch_client_banner_html())
+                    with gr.Row():
+                        batch_po_files = gr.File(
+                            label="Purchase Orders (.pdf, .txt, scan image, or mixed .zip bundle)",
+                            file_count="multiple",
+                            file_types=[".pdf", ".txt", ".zip", ".png", ".jpg", ".jpeg", ".webp"],
+                            type="filepath",
+                            scale=1,
+                        )
+                        batch_inv_files = gr.File(
+                            label="Vendor Invoices (.pdf, .txt, scan image, or .zip)",
+                            file_count="multiple",
+                            file_types=[".pdf", ".txt", ".zip", ".png", ".jpg", ".jpeg", ".webp"],
+                            type="filepath",
+                            scale=1,
+                        )
+                    with gr.Row(elem_classes=["ov-policy-form-row"]):
+                        batch_audit_mode = gr.Radio(
+                            label="Batch Reconciliation Mode",
+                            choices=["3-Way Match", "2-Way Match (Auto/PO+Inv)"],
+                            value="3-Way Match",
+                            scale=2,
+                        )
+                        batch_apply_tax = gr.Checkbox(
+                            label="Apply Tax Validation",
+                            value=False,
+                            scale=1,
+                        )
+                        batch_run_btn = gr.Button(
+                            "🚀 Run Batch Audit",
+                            elem_classes=["ov-exec-btn"],
+                            scale=1,
+                        )
+                    batch_kpi_html = gr.HTML(value=_render_batch_kpi_html(None))
+                    batch_results_table = gr.Dataframe(
+                        headers=[
+                            "PO",
+                            "Invoice",
+                            "Vendor",
+                            "PO Authorized",
+                            "Invoice Billed",
+                            "Variance",
+                            "Leakage Blocked",
+                            "Status",
+                            "Top Exception",
+                        ],
+                        value=[],
+                        interactive=False,
+                        wrap=True,
+                    )
+                    with gr.Row(elem_classes=["ov-policy-form-row"]):
+                        batch_export_format = gr.Radio(
+                            label="Consolidated Client & Accounting Export Format",
+                            choices=["PDF", "Tally / Zoho CSV", "CSV", "Markdown (.md)"],
+                            value="PDF",
+                            scale=2,
+                        )
+                        batch_export_btn = gr.Button(
+                            "📄 Export Consolidated Client Brief (PDF / Tally CSV)",
+                            elem_classes=["ov-hotswap-btn"],
+                            scale=1,
+                        )
+                    batch_brief_file = gr.File(label="Download Consolidated Client Brief / Accounting CSV")
+                    batch_brief_preview = gr.Markdown(
+                        value="*Upload PO/Invoice PDFs, scans, TXTs, or a ZIP bundle and click **🚀 Run Batch Audit** to compile a Consolidated Client Brief or TallyPrime / Zoho Books CSV.*",
+                        elem_classes=["ov-policy-status"],
+                    )
+                    with gr.Accordion(
+                        "📥 Automated Inbox & Drive Watcher (Gmail IMAP / Synced Drive Folder)",
+                        open=False,
+                        elem_classes=["ov-policy-accordion"],
+                    ):
+                        watcher_status_md = gr.Markdown(
+                            value=_render_watcher_status_md(),
+                            elem_classes=["ov-policy-status"],
+                        )
+                        with gr.Row(elem_classes=["ov-policy-form-row"]):
+                            watcher_source_type = gr.Radio(
+                                label="Inbox Watch Source",
+                                choices=["Synced Folder (Drive / Local)", "Gmail IMAP Inbox", "Google Drive Folder API"],
+                                value="Synced Folder (Drive / Local)",
+                                scale=2,
+                            )
+                            watcher_path_or_id = gr.Textbox(
+                                label="Folder Path / Drive Folder ID (optional)",
+                                placeholder="Leave blank for workspace/inbox/<client_id>/ or paste Drive folder ID",
+                                lines=1,
+                                scale=2,
+                            )
+                            watcher_gmail_filter = gr.Textbox(
+                                label="Gmail Subject Filter",
+                                value="INVOICE OR PO",
+                                lines=1,
+                                scale=1,
+                            )
+                        with gr.Row(elem_classes=["ov-policy-form-row"]):
+                            scan_inbox_btn = gr.Button(
+                                "📥 Scan Client Inbox Now",
+                                elem_classes=["ov-hotswap-btn"],
+                                scale=1,
+                            )
+                            toggle_watch_btn = gr.Button(
+                                "▶ Start Auto-Watch (30s)",
+                                elem_classes=["ov-quick-btn"],
+                                scale=1,
+                            )
+
                 with gr.Tab("CFO Boardroom"):
                     gr.HTML('<div class="ov-section-label">Executive Financial Defense ROI Calculator</div>')
                     with gr.Row(elem_classes=["overlord-row", "ov-cfo-row"]):
@@ -3332,7 +4001,7 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                             )
                             brief_format = gr.Radio(
                                 label="Export Format",
-                                choices=["PDF", "Markdown (.md)", "CSV"],
+                                choices=["PDF", "Tally / Zoho CSV", "Markdown (.md)", "CSV"],
                                 value="PDF",
                                 interactive=True,
                             )
@@ -3440,6 +4109,7 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
     audit_inputs = [
         scenario_selector, audit_mode, po_text_box, inv_text_box, gr_image,
         chaos_mode, apply_tax_toggle, custom_rule_input, custom_rule_file,
+        client_selector,
     ]
     audit_outputs = [
         run_btn, topbar_html, metrics_bar_html, telemetry_log, audit_findings_html,
@@ -3448,6 +4118,71 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         gr_image, hot_swap_alert_html,
     ]
     assert len(audit_outputs) == AUDIT_OUTPUT_COUNT
+
+    client_selector.change(
+        fn=on_client_change,
+        inputs=[client_selector],
+        outputs=[
+            policy_editor, policy_status, ledger_table, ledger_kpi_html,
+            batch_client_banner_html, client_create_status, storage_status_html,
+        ],
+        queue=False,
+    ).then(
+        fn=lambda cid: _render_watcher_status_md(cid),
+        inputs=[client_selector],
+        outputs=[watcher_status_md],
+        queue=False,
+    )
+    create_client_btn.click(
+        fn=on_create_client,
+        inputs=[new_client_name, new_client_currency],
+        outputs=[
+            client_selector, client_create_status, policy_editor, policy_status,
+            ledger_table, ledger_kpi_html, batch_client_banner_html, storage_status_html,
+        ],
+        queue=False,
+    ).then(
+        fn=lambda cid: _render_watcher_status_md(cid),
+        inputs=[client_selector],
+        outputs=[watcher_status_md],
+        queue=False,
+    )
+    batch_run_btn.click(
+        fn=handle_run_batch_audit,
+        inputs=[
+            batch_po_files, batch_inv_files, client_selector, batch_audit_mode,
+            batch_apply_tax, chaos_mode, llm_engine_selector,
+        ],
+        outputs=[
+            batch_state, batch_kpi_html, batch_results_table, batch_brief_preview,
+            ledger_table, ledger_kpi_html, storage_status_html, batch_brief_file,
+        ],
+        show_progress="hidden",
+    )
+    batch_export_btn.click(
+        fn=handle_export_batch_brief,
+        inputs=[batch_state, batch_export_format],
+        outputs=[batch_brief_file, batch_brief_preview],
+        queue=False,
+    )
+    scan_inbox_btn.click(
+        fn=handle_scan_client_inbox,
+        inputs=[
+            client_selector, watcher_source_type, watcher_path_or_id, watcher_gmail_filter,
+            batch_audit_mode, batch_apply_tax, chaos_mode, llm_engine_selector,
+        ],
+        outputs=[
+            batch_state, batch_kpi_html, batch_results_table, batch_brief_preview,
+            ledger_table, ledger_kpi_html, storage_status_html, batch_brief_file, watcher_status_md,
+        ],
+        show_progress="hidden",
+    )
+    toggle_watch_btn.click(
+        fn=handle_toggle_inbox_watcher,
+        inputs=[client_selector, watcher_source_type, watcher_path_or_id, watcher_gmail_filter],
+        outputs=[toggle_watch_btn, watcher_status_md],
+        queue=False,
+    )
 
     run_btn.click(
         fn=run_audit,
@@ -3486,9 +4221,9 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         show_progress="hidden",
         concurrency_limit=1,
     ).then(
-        fn=render_storage_status_html,
-        inputs=None,
-        outputs=[storage_status_html],
+        fn=lambda cid: (render_storage_status_html(), render_batch_client_banner_html(cid)),
+        inputs=[client_selector],
+        outputs=[storage_status_html, batch_client_banner_html],
         queue=False,
     )
     btn_hotswap_reaudit.click(
@@ -3498,9 +4233,9 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         show_progress="hidden",
         concurrency_limit=1,
     ).then(
-        fn=render_storage_status_html,
-        inputs=None,
-        outputs=[storage_status_html],
+        fn=lambda cid: (render_storage_status_html(), render_batch_client_banner_html(cid)),
+        inputs=[client_selector],
+        outputs=[storage_status_html, batch_client_banner_html],
         queue=False,
     )
     btn_reset_policies.click(
@@ -3510,9 +4245,9 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         show_progress="hidden",
         concurrency_limit=1,
     ).then(
-        fn=render_storage_status_html,
-        inputs=None,
-        outputs=[storage_status_html],
+        fn=lambda cid: (render_storage_status_html(), render_batch_client_banner_html(cid)),
+        inputs=[client_selector],
+        outputs=[storage_status_html, batch_client_banner_html],
         queue=False,
     )
     export_brief_btn.click(
@@ -3545,15 +4280,23 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         show_progress="hidden",
         concurrency_limit=1,
     ).then(
-        fn=render_storage_status_html,
-        inputs=None,
-        outputs=[storage_status_html],
+        fn=lambda cid: (render_storage_status_html(), render_batch_client_banner_html(cid)),
+        inputs=[client_selector],
+        outputs=[storage_status_html, batch_client_banner_html],
         queue=False,
     )
     demo.load(
-        fn=lambda: (json.dumps(load_policies(), indent=2), _format_policy_status_md(), render_storage_status_html()),
+        fn=_on_demo_load,
         inputs=None,
-        outputs=[policy_editor, policy_status, storage_status_html],
+        outputs=[
+            client_selector, policy_editor, policy_status, storage_status_html,
+            ledger_table, ledger_kpi_html, batch_client_banner_html,
+        ],
+        queue=False,
+    ).then(
+        fn=lambda cid: _render_watcher_status_md(cid),
+        inputs=[client_selector],
+        outputs=[watcher_status_md],
         queue=False,
     )
 

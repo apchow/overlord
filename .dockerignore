@@ -13,10 +13,15 @@ venv
 workspace/*.sqlite3
 workspace/*.sqlite3-shm
 workspace/*.sqlite3-wal
+workspace/overlord.db
+workspace/overlord.db-shm
+workspace/overlord.db-wal
 workspace/receipts/*
 workspace/exports/*
+workspace/inbox/*
 !workspace/receipts/.gitkeep
 !workspace/exports/.gitkeep
+!workspace/inbox/.gitkeep
 handoff.md
 DEMO_SCRIPT.md
 SUBMISSION.md
