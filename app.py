@@ -1471,11 +1471,19 @@ def _build_xai_fallback_reply(
     gr_text: str,
     invoice_text: str,
     audit_ctx: dict[str, Any],
+    currency: str | None = None,
 ) -> str:
-    """Context-aware offline fallback if live Gemini is unavailable or times out."""
+    """Context-aware offline fallback if live Gemini is unavailable or times out.
+
+    ``currency`` is the workspace currency the answer must be drafted in. It is applied to
+    the figures as they are formatted, not patched into the finished text: a blanket ``$``
+    replacement cannot tell a money amount from any other use of that character.
+    """
     msg = (user_message or "").strip().lower()
-    po_parsed = parse_po_document(po_text, use_llm=False)
-    inv_parsed = parse_invoice_document(invoice_text, use_llm=False)
+    code = structured_parser.normalize_currency(currency or audit_ctx.get("currency"))
+    sym = _currency_sym(code)
+    po_parsed = parse_po_document(po_text, use_llm=False, default_currency=code)
+    inv_parsed = parse_invoice_document(invoice_text, use_llm=False, default_currency=code)
     po_id = po_parsed["po_number"]
     inv_id = inv_parsed["invoice_number"]
     po_amt = float(po_parsed["authorized_amount"])
@@ -1493,7 +1501,10 @@ def _build_xai_fallback_reply(
         else f"an unauthorized '{extra_label}'"
     )
 
-    money_m = re.search(r"\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", msg)
+    money_m = re.search(
+        r"(?:\$|₹|€|£|\b(?:USD|INR|EUR|GBP)\b)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",
+        msg,
+    )
     is_hypothetical = (
         money_m is not None
         and re.search(r"\bif\b", msg)
@@ -1504,16 +1515,16 @@ def _build_xai_fallback_reply(
         delta = round(hypo - po_amt, 2)
         if delta > 0:
             return (
-                f"If the invoice billed ${hypo:,.2f} against {po_id}'s authorized cap of ${po_amt:,.2f}, "
-                f"the 3-Way Match would **FLAG** a ${delta:,.2f} overcharge and place the excess on dispute hold."
+                f"If the invoice billed {sym}{hypo:,.2f} against {po_id}'s authorized cap of {sym}{po_amt:,.2f}, "
+                f"the 3-Way Match would **FLAG** a {sym}{delta:,.2f} overcharge and place the excess on dispute hold."
             )
         under_note = (
-            f" (leaving a ${abs(delta):,.2f} under-bill note for AP review rather than triggering a dispute hold)"
+            f" (leaving a {sym}{abs(delta):,.2f} under-bill note for AP review rather than triggering a dispute hold)"
             if delta < 0
-            else " (exact match, $0.00 variance)"
+            else f" (exact match, {sym}0.00 variance)"
         )
         return (
-            f"If the invoice billed ${hypo:,.2f} against {po_id}'s authorized cap of ${po_amt:,.2f}, "
+            f"If the invoice billed {sym}{hypo:,.2f} against {po_id}'s authorized cap of {sym}{po_amt:,.2f}, "
             f"the 3-Way Match would **PASS** the spend ceiling with no overcharge{under_note}. "
             "Active policy rules would still be evaluated on the new total."
         )
@@ -1521,22 +1532,22 @@ def _build_xai_fallback_reply(
     if any(k in msg for k in ("memo", "approval", "approving", "approve")):
         return (
             f"**Internal AP Payment Memo ({inv_id} / {po_id}):** "
-            f"Payment of the base **${po_amt:,.2f}** contracted amount for the authorized line items is hereby **APPROVED** "
+            f"Payment of the base **{sym}{po_amt:,.2f}** contracted amount for the authorized line items is hereby **APPROVED** "
             f"per {po_id} and verified Goods Receipt ({gr_text}). "
             + (
                 ""
                 if variance <= 0
-                else f"However, the **${variance:,.2f}** billed for {short_units} undelivered unit(s) ('{extra_label}') is **REJECTED** "
+                else f"However, the **{sym}{variance:,.2f}** billed for {short_units} undelivered unit(s) ('{extra_label}') is **REJECTED** "
                 "and withheld until proof of delivery or a corrected invoice is received."
                 if short_units > 0
-                else f"However, the unauthorized **${variance:,.2f} '{extra_label}'** surcharge is **REJECTED** and withheld pending vendor credit memo."
+                else f"However, the unauthorized **{sym}{variance:,.2f} '{extra_label}'** surcharge is **REJECTED** and withheld pending vendor credit memo."
             )
         )
 
     if any(k in msg for k in ("about", "summarize", "summary")):
-        fee_note = f", which includes {charge_desc} (${variance:,.2f})" if variance > 0 else ""
+        fee_note = f", which includes {charge_desc} ({sym}{variance:,.2f})" if variance > 0 else ""
         return (
-            f"Invoice **{inv_id}** (referencing {po_id}) bills a total of **${inv_amt:,.2f}** "
+            f"Invoice **{inv_id}** (referencing {po_id}) bills a total of **{sym}{inv_amt:,.2f}** "
             f"for {len(inv_parsed['line_items'])} line item(s){fee_note}."
         )
 
@@ -1551,12 +1562,12 @@ def _build_xai_fallback_reply(
             return (
                 f"**Active Policy Engine Violations ({inv_id} / {po_id}):**\n\n"
                 f"{details}\n\n"
-                f"- **Invoice Billed:** `${inv_amt:,.2f}` | **Authorized PO:** `${po_amt:,.2f}` | "
-                f"**Protected Amount:** `${audit_ctx.get('recovered', inv_amt):,.2f}`"
+                f"- **Invoice Billed:** `{sym}{inv_amt:,.2f}` | **Authorized PO:** `{sym}{po_amt:,.2f}` | "
+                f"**Protected Amount:** `{sym}{audit_ctx.get('recovered', inv_amt):,.2f}`"
             )
         return (
             f"**Retrieved Gyansutr RAG Evidence ({po_id}):**\n\n"
-            f"- **Authorized Cap:** `${po_amt:,.2f}`\n"
+            f"- **Authorized Cap:** `{sym}{po_amt:,.2f}`\n"
             f"- **Governing Clause:** `{audit_ctx.get('rag_clause', 'Section 1.2')}`\n"
             f"- **Audit Ruling:** Any uncontracted surcharge such as `'{extra_label}'` is strictly non-billable without a countersigned Change Order."
         )
@@ -1576,9 +1587,9 @@ def _build_xai_fallback_reply(
     if any(k in msg for k in ("spanish", "translate", "español")):
         return (
             "**Translated Dispute Summary (Spanish):**\n\n"
-            f"La Orden de Compra `{po_id}` autorizó un pago fijo de `${po_amt:,.2f}`. "
-            f"La factura `{inv_id}` cobró `${inv_amt:,.2f}` debido a un cargo no autorizado (`{extra_label}`). "
-            f"Se detectó un sobrecargo de `${variance:,.2f}` y el pago ha sido retenido."
+            f"La Orden de Compra `{po_id}` autorizó un pago fijo de `{sym}{po_amt:,.2f}`. "
+            f"La factura `{inv_id}` cobró `{sym}{inv_amt:,.2f}` debido a un cargo no autorizado (`{extra_label}`). "
+            f"Se detectó un sobrecargo de `{sym}{variance:,.2f}` y el pago ha sido retenido."
         )
 
     domain_keywords = (
@@ -1598,8 +1609,8 @@ def _build_xai_fallback_reply(
     if chaos_triggered:
         return (
             f"**Chaos Mode Vision Exception Triggered:** {gr_text} "
-            f"Combined with `{po_id}` (`${po_amt:,.2f}`) vs `{inv_id}` (`${inv_amt:,.2f}`), "
-            f"funds of `${audit_ctx.get('recovered', inv_amt):,.2f}` have been protected under Short-Payment Hold."
+            f"Combined with `{po_id}` (`{sym}{po_amt:,.2f}`) vs `{inv_id}` (`{sym}{inv_amt:,.2f}`), "
+            f"funds of `{sym}{audit_ctx.get('recovered', inv_amt):,.2f}` have been protected under Short-Payment Hold."
         )
 
     p_viol = audit_ctx.get("policy_violations") or []
@@ -1612,22 +1623,22 @@ def _build_xai_fallback_reply(
             )
             policy_note = f" Policy Engine also triggered: {summary_rules}."
         return (
-            f"The Purchase Order ({po_id}) authorized a maximum of ${po_amt:,.2f}. "
-            f"The Vendor Invoice ({inv_id}) billed ${inv_amt:,.2f}, including {charge_desc}. "
-            f"Therefore, an overcharge of ${variance:,.2f} was detected.{policy_note}"
+            f"The Purchase Order ({po_id}) authorized a maximum of {sym}{po_amt:,.2f}. "
+            f"The Vendor Invoice ({inv_id}) billed {sym}{inv_amt:,.2f}, including {charge_desc}. "
+            f"Therefore, an overcharge of {sym}{variance:,.2f} was detected.{policy_note}"
         )
 
     if p_viol:
         summary_rules = "; ".join(str(v.get("reason") or v.get("id") or "Policy violation") for v in p_viol)
         return (
             f"**Policy Engine Violation Triggered:** {summary_rules}. "
-            f"Invoice `{inv_id}` (`${inv_amt:,.2f}`) against `{po_id}` (`${po_amt:,.2f}`) was flagged "
-            f"(protected: `${audit_ctx.get('recovered', 0.0):,.2f}`)."
+            f"Invoice `{inv_id}` (`{sym}{inv_amt:,.2f}`) against `{po_id}` (`{sym}{po_amt:,.2f}`) was flagged "
+            f"(protected: `{sym}{audit_ctx.get('recovered', 0.0):,.2f}`)."
         )
 
     return (
-        f"No discrepancy was detected. {po_id} authorized `${po_amt:,.2f}`, Gemini Vision confirmed "
-        f"`{gr_text}`, and {inv_id} billed `${inv_amt:,.2f}` ($0.00 variance)."
+        f"No discrepancy was detected. {po_id} authorized `{sym}{po_amt:,.2f}`, Gemini Vision confirmed "
+        f"`{gr_text}`, and {inv_id} billed `{sym}{inv_amt:,.2f}` ({sym}0.00 variance)."
     )
 
 
@@ -1665,6 +1676,10 @@ def chat_with_auditor(
         return norm_history, ""
 
     ctx = audit_ctx if isinstance(audit_ctx, dict) else {}
+    currency = structured_parser.normalize_currency(
+        ctx.get("currency") or _client_currency(ctx.get("client_id"))
+    )
+    sym = _currency_sym(currency)
     po_text = (po_text_input or "").strip() or ctx.get("po_text") or SCENARIOS[DEFAULT_SCENARIO]["po_text"]
     inv_text = (inv_text_input or "").strip() or ctx.get("invoice_text") or SCENARIOS[DEFAULT_SCENARIO]["inv_text"]
     gr_text = ctx.get("vision_summary") or SCENARIOS[DEFAULT_SCENARIO]["gr_status"]
@@ -1690,12 +1705,16 @@ def chat_with_auditor(
         f"- PO: {po_text}\n"
         f"- GR: {gr_text}\n"
         f"- Invoice: {inv_text}\n"
-        f"- Verified Math Summary: PO Authorized=${po_amt:,.2f}, Invoice Billed=${inv_amt:,.2f}, Overcharge Variance=${variance:,.2f}\n"
+        f"- Verified Math Summary: PO Authorized={sym}{po_amt:,.2f}, Invoice Billed={sym}{inv_amt:,.2f}, "
+        f"Overcharge Variance={sym}{variance:,.2f}\n"
+        f"- Currency: {currency}. Write every monetary figure as {sym}<amount> "
+        f"(e.g. {sym}{po_amt:,.0f}); never use another currency symbol.\n"
         f"- Triggered Policy Engine Violations: {policy_ctx_str}\n"
         "You must answer the user's questions based strictly on this context. "
         "If they ask 'What is the invoice about?', provide a 1-sentence summary of the invoice and its total. "
-        "If they ask 'Why did you flag this?' or ask about policy rules, ALWAYS state the exact dollar figures "
-        "(PO amount, Invoice total, and overcharge variance when > $0) AND cite any Triggered Policy Engine Violations "
+        "If they ask 'Why did you flag this?' or ask about policy rules, ALWAYS state the exact figures "
+        f"in {currency} (PO amount, Invoice total, and overcharge variance when > {sym}0) AND cite any Triggered "
+        "Policy Engine Violations "
         "(rule ID, name, reason, action) or GR shortage. "
         "If they ask an out-of-domain question (e.g., 'What is the capital of France?'), "
         "politely decline without answering it and steer them back to the 3-Way Match audit."
@@ -1719,12 +1738,10 @@ def chat_with_auditor(
 
     if not reply:
         try:
-            reply = _build_xai_fallback_reply(text, po_text, gr_text, inv_text, ctx)
+            reply = _build_xai_fallback_reply(text, po_text, gr_text, inv_text, ctx, currency=currency)
         except Exception as exc:
             reply = f"Auditor recovered safely from an input error: {exc}"
 
-    # Answers are drafted with USD figures; render them in the workspace currency.
-    reply = _localize_currency(reply, ctx.get("currency"))
     norm_history.append({"role": "user", "content": text})
     norm_history.append({"role": "assistant", "content": reply})
     return norm_history, ""
@@ -3641,14 +3658,6 @@ def _client_currency(client_id: str | None = None) -> str:
     """ISO currency code stored on a client workspace (USD when unset)."""
     meta = storage.get_client(_resolve_client_id(client_id)) or {}
     return structured_parser.normalize_currency(meta.get("currency"))
-
-
-def _localize_currency(text: str, currency: str | None) -> str:
-    """Swap `$` for the workspace symbol in prose that was drafted in USD."""
-    sym = _currency_sym(currency)
-    if not text or sym == "$":
-        return text
-    return text.replace("$", sym)
 
 
 def _resolve_client_id(client_id: str | None = None) -> str:

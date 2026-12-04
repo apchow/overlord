@@ -66,7 +66,7 @@ DEFAULT_POLICIES: dict[str, Any] = {
             "operator": ">",
             "value": 5000,
             "severity": "HIGH",
-            "reason": "Invoice total exceeds the $5,000 automatic-approval cap.",
+            "reason": "Invoice total exceeds the automatic-approval cap; CFO sign-off required.",
             "action": "FLAG_CFO_REVIEW",
             "active": True,
         },
