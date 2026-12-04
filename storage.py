@@ -113,6 +113,19 @@ def init_db(db_path: str | Path | None = None) -> Path:
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS review_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_id TEXT NOT NULL,
+                audit_run_id INTEGER NOT NULL,
+                decision TEXT NOT NULL,
+                note TEXT DEFAULT '',
+                reviewer TEXT DEFAULT '',
+                decided_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_review_decisions_run
+                ON review_decisions(client_id, audit_run_id, id DESC);
+
             CREATE TABLE IF NOT EXISTS watcher_seen_items (
                 client_id TEXT NOT NULL,
                 source_type TEXT NOT NULL,
@@ -134,6 +147,7 @@ def init_db(db_path: str | Path | None = None) -> Path:
             ("cgst", "REAL DEFAULT 0.0"),
             ("sgst", "REAL DEFAULT 0.0"),
             ("igst", "REAL DEFAULT 0.0"),
+            ("audit_uid", "TEXT DEFAULT ''"),
         ):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE audit_runs ADD COLUMN {col_name} {col_def}")
@@ -556,3 +570,117 @@ def mark_watcher_seen_item(
             """,
             (cid, source_type, str(external_id), str(filename), _utc_now()),
         )
+
+
+# ---------------------------------------------------------------------------
+# Review queue: held invoices awaiting a human approve / reject decision
+# ---------------------------------------------------------------------------
+
+REVIEW_DECISIONS = ("approved", "rejected")
+
+
+def link_run_audit_uid(client_id: str, run_id: int, audit_uid: str, db_path: str | Path | None = None) -> None:
+    """Remember the global (hash-chained ledger) audit id for a client-scoped run."""
+    if not audit_uid:
+        return
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        conn.execute(
+            "UPDATE audit_runs SET audit_uid = ? WHERE id = ? AND client_id = ?",
+            (str(audit_uid), int(run_id), normalize_client_id(client_id)),
+        )
+
+
+def _is_held(run: dict[str, Any]) -> bool:
+    if str(run.get("audit_mode", "")).strip().lower() == "upi settlement":
+        return False
+    return str(run.get("status", "")).strip().upper() == "FLAGGED" or bool(run.get("violations"))
+
+
+def list_review_queue(
+    client_id: str = DEFAULT_CLIENT_ID,
+    include_decided: bool = False,
+    limit: int = 200,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Held invoices for one client, newest first.
+
+    Re-auditing the same PO/invoice pair supersedes the older run, so only the latest run per
+    pair is listed. Each row carries its latest decision (or None while still pending).
+    """
+    cid = normalize_client_id(client_id)
+    runs = get_client_ledger(cid, limit=500, db_path=db_path)
+    with _connect(db_path) as conn:
+        decided = {
+            row["audit_run_id"]: dict(row)
+            for row in conn.execute(
+                """
+                SELECT d.* FROM review_decisions d
+                JOIN (SELECT audit_run_id, MAX(id) AS mid FROM review_decisions
+                      WHERE client_id = ? GROUP BY audit_run_id) latest ON latest.mid = d.id
+                """,
+                (cid,),
+            ).fetchall()
+        }
+    queue: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for run in runs:  # newest first
+        if str(run.get("audit_mode", "")).strip().lower() == "upi settlement":
+            continue  # a settlement record never supersedes or hides the audit it belongs to
+        key = (str(run.get("po_id", "")).strip().upper(), str(run.get("invoice_id", "")).strip().upper())
+        if key in seen:
+            continue
+        seen.add(key)
+        if not _is_held(run):
+            continue
+        decision = decided.get(run["id"])
+        if decision and not include_decided:
+            continue
+        queue.append({**run, "decision": decision})
+        if len(queue) >= max(1, min(int(limit), 500)):
+            break
+    return queue
+
+
+def record_review_decision(
+    client_id: str,
+    run_id: int,
+    decision: str,
+    note: str = "",
+    reviewer: str = "",
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Approve (release payment) or reject (keep the hold) a held run of this client."""
+    verdict = str(decision or "").strip().lower()
+    if verdict not in REVIEW_DECISIONS:
+        raise ValueError(f"decision must be one of: {', '.join(REVIEW_DECISIONS)}")
+    init_db(db_path)
+    cid = normalize_client_id(client_id)
+    with _connect(db_path) as conn:
+        run = conn.execute(
+            "SELECT id, audit_uid, violations_json FROM audit_runs WHERE id = ? AND client_id = ?",
+            (int(run_id), cid),
+        ).fetchone()
+        if run is None:
+            raise ValueError(f"Run {run_id} does not exist for client {cid!r}.")
+        decided_at = _utc_now()
+        cur = conn.execute(
+            "INSERT INTO review_decisions (client_id, audit_run_id, decision, note, reviewer, decided_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (cid, int(run_id), verdict, str(note or "")[:1000], str(reviewer or "")[:120], decided_at),
+        )
+    try:
+        violations = json.loads(run["violations_json"] or "[]")
+    except Exception:
+        violations = []
+    return {
+        "id": cur.lastrowid,
+        "client_id": cid,
+        "audit_run_id": int(run_id),
+        "decision": verdict,
+        "note": str(note or "")[:1000],
+        "reviewer": str(reviewer or "")[:120],
+        "decided_at": decided_at,
+        "audit_uid": run["audit_uid"] or "",
+        "violations": violations,
+    }

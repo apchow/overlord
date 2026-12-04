@@ -3,19 +3,27 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="color-scheme" content="dark" />
+  <meta name="color-scheme" content="light dark" />
   <title>Project Overlord // Financial Defense Engine</title>
   <style>
     :root {
-      color-scheme: dark;
+      color-scheme: light dark;
+      --bg: #F6F4EF; --panel: #FFFFFF; --border: #DCD8CF; --text: #1F2328;
+      --muted: #5F6672; --accent: #B34422; --code-bg: #F0EDE6; --heading: #111418;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0A0B0E; --panel: #12141A; --border: #2A2D37; --text: #E7E9EE;
+        --muted: #8B93A7; --accent: #10B981; --code-bg: #0D0F14; --heading: #FFFFFF;
+      }
     }
     * { box-sizing: border-box; }
     html, body {
       margin: 0;
       padding: 0;
       height: 100%;
-      background: #0A0B0E;
-      color: #E7E9EE;
+      background: var(--bg);
+      color: var(--text);
       font-family: Inter, "Segoe UI", system-ui, sans-serif;
     }
     .shell {
@@ -28,35 +36,35 @@
       justify-content: space-between;
       align-items: center;
       padding: 10px 18px;
-      background: #12141A;
-      border-bottom: 1px solid #2A2D37;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
       font-family: "JetBrains Mono", Consolas, monospace;
       font-size: 12px;
     }
-    .brand { color: #10B981; font-weight: 700; }
-    .meta { color: #8B93A7; }
+    .brand { color: var(--accent); font-weight: 700; }
+    .meta { color: var(--muted); }
     .frame-wrap { flex: 1; position: relative; }
     iframe {
       width: 100%;
       height: 100%;
       border: none;
-      background: #0A0B0E;
+      background: var(--bg);
     }
     .card {
       max-width: 680px;
       margin: 64px auto;
       padding: 28px;
-      background: #12141A;
-      border: 1px solid #2A2D37;
-      border-left: 4px solid #10B981;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
       border-radius: 10px;
     }
-    h1 { margin-top: 0; font-size: 22px; color: #FFFFFF; }
-    p { color: #CBD5E1; line-height: 1.55; }
+    h1 { margin-top: 0; font-size: 22px; color: var(--heading); }
+    p { color: var(--muted); line-height: 1.55; }
     code {
-      background: #0D0F14;
-      border: 1px solid #2A2D37;
-      color: #10B981;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      color: var(--accent);
       padding: 2px 6px;
       border-radius: 4px;
       font-family: "JetBrains Mono", Consolas, monospace;
@@ -66,8 +74,8 @@
 <body>
   <div class="shell">
     <div class="bar">
-      <span class="brand">PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE (PS-BA1)</span>
-      <span class="meta">OBSIDIAN MISSION CONTROL PROXY</span>
+      <span class="brand">PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE</span>
+      <span class="meta">MISSION CONTROL PROXY</span>
     </div>
     <div id="mount" class="frame-wrap"></div>
   </div>
@@ -78,11 +86,9 @@
     const mount = document.getElementById("mount");
     if (OVERLORD_BACKEND_URL) {
       const frame = document.createElement("iframe");
-      const targetUrl = new URL(OVERLORD_BACKEND_URL, window.location.href);
-      if (!targetUrl.searchParams.has("__theme")) {
-        targetUrl.searchParams.set("__theme", "dark");
-      }
-      frame.src = targetUrl.toString();
+      // No forced __theme: the app's own Light / Dark / System switch decides, and
+      // forcing dark here only caused a dark flash before the user's choice applied.
+      frame.src = new URL(OVERLORD_BACKEND_URL, window.location.href).toString();
       frame.allow = "clipboard-read; clipboard-write";
       mount.appendChild(frame);
     } else {

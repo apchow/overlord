@@ -14,6 +14,11 @@ venv/
 
 # Tooling caches
 .pytest_cache/
+pytest-of-*/
+gradio/
+/overlord_gr_*.png
+/overlord_upi_qr.png
+backups/
 .ruff_cache/
 .mypy_cache/
 

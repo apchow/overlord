@@ -1,5 +1,5 @@
 """
-PROJECT OVERLORD // THE FINANCIAL DEFENSE ENGINE (PS-BA1)
+PROJECT OVERLORD // THE FINANCIAL DEFENSE ENGINE
 Production-Grade Multi-Way AP Reconciliation Platform
 
 Core Capabilities:
@@ -25,6 +25,7 @@ import os
 import random
 import re
 import socket
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -37,14 +38,15 @@ from html import escape
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
-import gradio as gr
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from langgraph.graph import END, START, StateGraph
 from PIL import Image, ImageDraw
 
+import auth
 import batch_runner
+import gradio as gr
 import inbox_watcher
 import overlord_db
 import policy_engine
@@ -62,6 +64,16 @@ from policy_engine import (
     save_policies,
 )
 
+# When launched as `python app.py` this module runs as `__main__`. batch_runner (and the
+# inbox watcher through it) does a lazy `import app`; without this alias that import would
+# re-execute the whole file and rebuild the Gradio UI inside a live request, which fails
+# with "'Dropdown' object has no attribute '_id'".
+if __name__ == "__main__":
+    from logging_setup import configure_logging
+
+    configure_logging().info("overlord starting auth=%s", auth.auth_enabled())
+    sys.modules.setdefault("app", sys.modules[__name__])
+
 load_dotenv()
 _DEFAULT_POLICY_PATH = Path(policy_engine.POLICY_FILE).resolve()
 overlord_db.init_db()
@@ -74,7 +86,20 @@ _INBOX_WATCHER = inbox_watcher.InboxWatcherService()
 # 1. ENTERPRISE SEED DATA & MULTI-SCENARIO PRESETS
 # ==============================================================================
 
+BLANK_SCENARIO_KEY = "Start Blank — Use Your Own Documents"
+
 SCENARIOS: dict[str, dict[str, Any]] = {
+    BLANK_SCENARIO_KEY: {
+        "po_id": "",
+        "inv_id": "",
+        "vendor": "",
+        "gr_delivered_qty": 0,
+        "gr_expected_qty": 0,
+        "gr_status": "Awaiting Goods Receipt upload.",
+        "gr_short": False,
+        "po_text": "",
+        "inv_text": "",
+    },
     "Scenario A: Unauthorized Setup Fee ($100 Overcharge)": {
         "po_id": "PO #8842",
         "inv_id": "INV-2024-001",
@@ -259,27 +284,50 @@ def read_audit_receipts(limit: int = 25) -> list[dict[str, Any]]:
     return records[-limit:]
 
 
+def _latest_run_recovered(record: dict[str, Any], seen: set[tuple[str, str]]) -> float:
+    """Protected amount to count for one ledger row, iterating newest-first.
+
+    Re-auditing the same PO/invoice pair must not add its exposure again, so only the
+    most recent audit run per pair counts. Settlement rows never carry protection.
+    """
+    if str(record.get("audit_mode", "")).strip().lower() == "upi settlement":
+        return 0.0
+    key = (
+        str(record.get("po_id", "")).strip().upper(),
+        str(record.get("invoice_id", "")).strip().upper(),
+    )
+    if key in seen:
+        return 0.0
+    seen.add(key)
+    try:
+        return float(record.get("recovered", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def build_ledger_rows_and_total(client_id: str | None = None) -> tuple[list[list[Any]], float]:
     """Render client-scoped audit history from storage.py with SQLite/JSONL compatibility."""
     active_cid = storage.normalize_client_id(
         client_id or _RUNTIME_STATE.get("active_client_id", storage.DEFAULT_CLIENT_ID)
     )
+    # Ledger amounts are stored as bare numbers, so render them in the workspace's currency.
+    sym = _currency_sym((storage.get_client(active_cid) or {}).get("currency"))
     try:
         client_records = storage.get_client_ledger(active_cid, limit=50)
         if client_records:
             rows: list[list[Any]] = []
             recovered_total = 0.0
-            for record in client_records:
-                recovered = float(record.get("recovered", 0.0) or 0.0)
-                recovered_total += recovered
+            seen_invoices: set[tuple[str, str]] = set()
+            for record in client_records:  # newest first
+                recovered_total += _latest_run_recovered(record, seen_invoices)
                 rows.append([
                     record.get("timestamp", ""),
                     record.get("po_id", "PO #8842"),
                     record.get("invoice_id", "INV-2024-001"),
                     record.get("audit_mode", "3-Way Match"),
-                    f"${float(record.get('po_authorized', 0.0)):,.2f}",
-                    f"${float(record.get('invoice_billed', 0.0)):,.2f}",
-                    f"${float(record.get('variance', 0.0)):,.2f}",
+                    f"{sym}{float(record.get('po_authorized', 0.0)):,.2f}",
+                    f"{sym}{float(record.get('invoice_billed', 0.0)):,.2f}",
+                    f"{sym}{float(record.get('variance', 0.0)):,.2f}",
                     record.get("status", "UNKNOWN"),
                 ])
             return rows, round(recovered_total, 2)
@@ -292,17 +340,17 @@ def build_ledger_rows_and_total(client_id: str | None = None) -> tuple[list[list
         if db_records:
             rows = []
             recovered_total = 0.0
-            for record in db_records:
-                recovered = float(record.get("recovered", 0.0) or 0.0)
-                recovered_total += recovered
+            seen_invoices = set()
+            for record in db_records:  # newest first
+                recovered_total += _latest_run_recovered(record, seen_invoices)
                 rows.append([
                     record.get("created_at", ""),
                     record.get("po_id", "PO #8842"),
                     record.get("invoice_id", "INV-2024-001"),
                     record.get("audit_mode", "3-Way Match"),
-                    f"${float(record.get('po_authorized', 0.0)):,.2f}",
-                    f"${float(record.get('invoice_billed', 0.0)):,.2f}",
-                    f"${float(record.get('variance', 0.0)):,.2f}",
+                    f"{sym}{float(record.get('po_authorized', 0.0)):,.2f}",
+                    f"{sym}{float(record.get('invoice_billed', 0.0)):,.2f}",
+                    f"{sym}{float(record.get('variance', 0.0)):,.2f}",
                     record.get("status", "UNKNOWN"),
                 ])
             return rows, round(recovered_total, 2)
@@ -311,20 +359,21 @@ def build_ledger_rows_and_total(client_id: str | None = None) -> tuple[list[list
     records = read_audit_receipts(limit=50)
     rows: list[list[Any]] = []
     total_recovered = 0.0
+    seen_receipts: set[tuple[str, str]] = set()
     for rec in reversed(records):
         if rec.get("event") != "OVERLORD_AUDIT":
             continue
         var = float(rec.get("variance", 0.0) or 0.0)
         rec_amt = float(rec.get("recovered", var if rec.get("status") == "FLAGGED" else 0.0) or 0.0)
-        total_recovered += rec_amt
+        total_recovered += _latest_run_recovered({**rec, "recovered": rec_amt}, seen_receipts)
         rows.append([
             rec.get("timestamp", ""),
             rec.get("po_id", "PO #8842"),
             rec.get("invoice_id", "INV-2024-001"),
             rec.get("audit_mode", "3-Way Match"),
-            f"${float(rec.get('po_authorized', 0.0)):,.2f}",
-            f"${float(rec.get('invoice_billed', 0.0)):,.2f}",
-            f"${var:,.2f}",
+            f"{sym}{float(rec.get('po_authorized', 0.0)):,.2f}",
+            f"{sym}{float(rec.get('invoice_billed', 0.0)):,.2f}",
+            f"{sym}{var:,.2f}",
             rec.get("status", "FLAGGED"),
         ])
     return rows, round(total_recovered, 2)
@@ -341,7 +390,7 @@ def export_audit_certificate(audit_ctx: dict[str, Any]) -> str | None:
     payload = {
         "certificate_id": cert_id,
         "issued_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "engine": "Project Overlord PS-BA1 (Gyansutr RAG + LangGraph + Gemini Vision)",
+        "engine": "Project Overlord (Gyansutr RAG + LangGraph + Gemini Vision)",
         "audit_summary": audit_ctx,
     }
     Path(out_path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -420,16 +469,21 @@ def parse_po_document(
     po_text: str,
     use_llm: bool | None = None,
     genai_client: Any = None,
+    default_currency: str = "USD",
 ) -> dict[str, Any]:
-    """Parse messy/structured PO text via Gemini Structured JSON (with regex+GST safety net) + Gyansutr RAG."""
-    default_po = SCENARIOS[DEFAULT_SCENARIO]["po_text"]
-    text = (po_text or "").strip() or default_po
+    """Parse messy/structured PO text via Gemini Structured JSON (with regex+GST safety net) + Gyansutr RAG.
+
+    Blank/whitespace-only input is never swapped for the built-in demo PO: a functional
+    app must show an honestly empty document, not invented vendor/amount data.
+    """
+    text = (po_text or "").strip()
     parsed = structured_parser.extract_po_structured(
         text,
-        default_text=default_po,
+        default_text="",
         use_llm=use_llm,
         llm_backend=str(_RUNTIME_STATE.get("llm_backend", "Auto (Gemini → Local Ollama)")),
         genai_client=genai_client,
+        default_currency=default_currency,
     )
     po_id = parsed["po_number"]
     chunks = chunk_text(text, max_words=60, overlap=12, section_hint=po_id)
@@ -444,7 +498,7 @@ def parse_po_document(
     return {
         **parsed,
         "chunk_count": len(chunks),
-        "retrieved_sections": [c["section"] for c in top_chunks] or ["Section 1.2"],
+        "retrieved_sections": [c["section"] for c in top_chunks] or (["Section 1.2"] if text else []),
         "retrieved_context": top_chunks[0]["text"] if top_chunks else text[:160],
     }
 
@@ -454,17 +508,22 @@ def parse_invoice_document(
     apply_tax: bool = False,
     use_llm: bool | None = None,
     genai_client: Any = None,
+    default_currency: str = "USD",
 ) -> dict[str, Any]:
-    """Parse messy Vendor Invoice / GST bill via Gemini Structured JSON with deterministic math fallback."""
-    default_inv = SCENARIOS[DEFAULT_SCENARIO]["inv_text"]
-    text = (inv_text or "").strip() or default_inv
+    """Parse messy Vendor Invoice / GST bill via Gemini Structured JSON with deterministic math fallback.
+
+    Blank/whitespace-only input is never swapped for the built-in demo invoice (see
+    parse_po_document for why).
+    """
+    text = (inv_text or "").strip()
     return structured_parser.extract_invoice_structured(
         text,
         apply_tax=apply_tax,
-        default_text=default_inv,
+        default_text="",
         use_llm=use_llm,
         llm_backend=str(_RUNTIME_STATE.get("llm_backend", "Auto (Gemini → Local Ollama)")),
         genai_client=genai_client,
+        default_currency=default_currency,
     )
 
 
@@ -480,32 +539,58 @@ def reconcile_three_way(
     """
     po_amt = float(po_data.get("authorized_amount", 500.00))
     inv_amt = float(invoice_data.get("billed_total", 600.00))
+    sym = _currency_sym(po_data.get("currency") or invoice_data.get("currency"))
     po_items = po_data.get("line_items", [])
     inv_items = invoice_data.get("line_items", [])
 
-    po_norm_names = [re.sub(r"[^a-z0-9]+", " ", i["description"].lower()).strip() for i in po_items]
+    def _norm(desc: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", str(desc).lower()).strip()
+
+    def _base(desc: str) -> str:
+        # Drop parenthetical qualifiers ("(Delivered)", "(Enterprise Seat)") and a leading "8x" quantity.
+        core = re.sub(r"\([^)]*\)", " ", str(desc).lower())
+        core = re.sub(r"^\s*\d+(?:\.\d+)?\s*x\s+", "", core)
+        return _norm(core)
+
+    po_norm_names = [_norm(i["description"]) for i in po_items]
+    po_base_names = [_base(i["description"]) for i in po_items]
     flagged_items: list[dict[str, Any]] = []
     annotated_inv_items: list[dict[str, Any]] = []
+    billed_per_po_line: dict[int, float] = {}
+
+    def _match_po_index(inv_desc: str) -> int | None:
+        inv_norm = _norm(inv_desc)
+        for idx, p in enumerate(po_norm_names):
+            if inv_norm == p or (len(inv_norm) > 5 and (inv_norm in p or p in inv_norm)):
+                return idx
+        inv_base = _base(inv_desc)
+        if len(inv_base) > 3:
+            for idx, p in enumerate(po_base_names):
+                if inv_base == p:
+                    return idx
+        return None
 
     for inv_item in inv_items:
-        inv_norm = re.sub(r"[^a-z0-9]+", " ", inv_item["description"].lower()).strip()
-        is_contracted = any(
-            inv_norm == p or (len(inv_norm) > 5 and (inv_norm in p or p in inv_norm))
-            for p in po_norm_names
-        )
-        # Also catch exact PO cap exceedance when line item matches name but inflates price
-        matching_po = next(
-            (po_items[idx] for idx, p in enumerate(po_norm_names) if inv_norm == p or (len(inv_norm) > 5 and (inv_norm in p or p in inv_norm))),
-            None,
-        )
+        po_idx = _match_po_index(inv_item["description"])
         is_flagged = False
         flag_reason = ""
-        if not is_contracted:
+        if po_idx is None:
             is_flagged = True
             flag_reason = "Uncontracted line item not authorized in PO"
-        elif matching_po and float(inv_item["amount"]) > float(matching_po["amount"]):
-            is_flagged = True
-            flag_reason = f"Billed ${inv_item['amount']:,.2f} exceeds PO line ${matching_po['amount']:,.2f}"
+        else:
+            matching_po = po_items[po_idx]
+            po_line_amt = float(matching_po["amount"])
+            cumulative = round(billed_per_po_line.get(po_idx, 0.0) + float(inv_item["amount"]), 2)
+            billed_per_po_line[po_idx] = cumulative
+            if float(inv_item["amount"]) > po_line_amt + 0.005:
+                is_flagged = True
+                flag_reason = f"Billed {sym}{inv_item['amount']:,.2f} exceeds PO line {sym}{po_line_amt:,.2f}"
+            elif cumulative > po_line_amt + 0.005:
+                is_flagged = True
+                flag_reason = (
+                    f"Cumulative billing {sym}{cumulative:,.2f} for \"{matching_po['description']}\" "
+                    f"exceeds PO line {sym}{po_line_amt:,.2f} (quantity beyond authorized/verified units)"
+                )
 
         if is_flagged:
             flagged_items.append({**inv_item, "reason": flag_reason})
@@ -520,7 +605,7 @@ def reconcile_three_way(
         flagged_items.append({
             "description": annotated_inv_items[-1]["description"],
             "amount": variance,
-            "reason": f"Invoice total exceeds PO by ${variance:,.2f}",
+            "reason": f"Invoice total exceeds PO by {sym}{variance:,.2f}",
         })
 
     primary_extra = (
@@ -592,9 +677,12 @@ def preprocess_gr_image(img_path: str) -> tuple[str, str]:
         return "", "fallback"
 
 
+XAI_BBOX_IMAGE_NAME = "overlord_gr_xai_bbox.png"
+
+
 def draw_vision_xai_bounding_box(img_path: str, missing_label: str = "MISSING INVENTORY: 2 OF 10 UNITS") -> str:
     """Draw a red XAI bounding box over the empty manifest/dock zone for missing items."""
-    out_path = os.path.join(tempfile.gettempdir(), "overlord_gr_xai_bbox.png")
+    out_path = os.path.join(tempfile.gettempdir(), XAI_BBOX_IMAGE_NAME)
     try:
         with Image.open(img_path) as im:
             canvas = im.convert("RGB").copy()
@@ -622,6 +710,7 @@ class _OptionalOverlordState(TypedDict, total=False):
 
 
 class OverlordState(_OptionalOverlordState):
+    currency: str
     po_text: str
     gr_image_path: str | None
     invoice_text: str
@@ -822,7 +911,7 @@ def _call_gemini_safe(
 
 def po_parser_node(state: OverlordState) -> dict[str, Any]:
     """Node 1 (PO Parser): Gemini Structured JSON + regex/GST fallback + Gyansutr RAG."""
-    po_data = parse_po_document(state.get("po_text", ""))
+    po_data = parse_po_document(state.get("po_text", ""), default_currency=state.get("currency", "USD"))
     if po_data.get("parser_mode") != "Gemini Structured JSON":
         gemini_note = _call_gemini_safe(
             f"In 1 short sentence, state the PO number and authorized amount from:\n{state.get('po_text', '')[:1200]}",
@@ -832,12 +921,13 @@ def po_parser_node(state: OverlordState) -> dict[str, Any]:
             po_data["gemini_summary"] = gemini_note
     gstin = po_data.get("vendor_gstin") or ""
     gst_note = f" | GSTIN: {gstin}" if gstin else ""
+    amt_sym = _currency_sym(po_data.get("currency") or state.get("currency"))
     logs = [
         _log("INIT :: Booting Overlord Financial Defense Engine (Gyansutr RAG + LangGraph)..."),
         _log(
             f"[STATE: ROUTING] -> Node 1: PO Parser ({po_data['po_number']}, "
             f"{po_data['chunk_count']} RAG chunks, {po_data.get('parser_mode', 'Regex+GST')}{gst_note}) "
-            f"-> Authorized: ${po_data['authorized_amount']:,.2f}"
+            f"-> Authorized: {amt_sym}{po_data['authorized_amount']:,.2f}"
         ),
     ]
     return {"po_data": po_data, "step_logs": logs, "logs": logs}
@@ -848,6 +938,10 @@ def vision_agent_node(state: OverlordState) -> dict[str, Any]:
     sc = SCENARIOS.get(state.get("scenario_name", ""), SCENARIOS[DEFAULT_SCENARIO])
     img_path = state.get("gr_image_path") or DEFAULT_GR_IMAGE_PATH
     if not isinstance(img_path, str) or not os.path.exists(img_path):
+        img_path = DEFAULT_GR_IMAGE_PATH
+    elif os.path.basename(img_path) == XAI_BBOX_IMAGE_NAME:
+        # The image component echoes back the previous run's annotated overlay; never
+        # re-inspect our own XAI output as if it were fresh dock evidence.
         img_path = DEFAULT_GR_IMAGE_PATH
 
     b64, dim_label = preprocess_gr_image(img_path)
@@ -899,13 +993,18 @@ def vision_agent_node(state: OverlordState) -> dict[str, Any]:
 
 def invoice_parser_node(state: OverlordState) -> dict[str, Any]:
     """Node 3 (Invoice Parser): Structured JSON/GST multi-column extraction + math check."""
-    inv_data = parse_invoice_document(state.get("invoice_text", ""), apply_tax=bool(state.get("apply_tax", False)))
+    inv_data = parse_invoice_document(
+        state.get("invoice_text", ""),
+        apply_tax=bool(state.get("apply_tax", False)),
+        default_currency=state.get("currency", "USD"),
+    )
+    tax_sym = _currency_sym(inv_data.get("currency") or state.get("currency"))
     split = inv_data.get("tax_split") or {}
-    gst_parts = [f"{k.upper()}=${float(split.get(k, 0)):,.2f}" for k in ("cgst", "sgst", "igst") if float(split.get(k, 0) or 0) > 0]
+    gst_parts = [f"{k.upper()}={tax_sym}{float(split.get(k, 0)):,.2f}" for k in ("cgst", "sgst", "igst") if float(split.get(k, 0) or 0) > 0]
     if gst_parts:
         tax_note = " + GST(" + ", ".join(gst_parts) + ")"
     elif inv_data["tax_amount"] > 0:
-        tax_note = f" + 10% Tax (${inv_data['tax_amount']:,.2f})"
+        tax_note = f" + 10% Tax ({tax_sym}{inv_data['tax_amount']:,.2f})"
     else:
         tax_note = ""
     hsn_list = inv_data.get("hsn_codes") or []
@@ -915,7 +1014,7 @@ def invoice_parser_node(state: OverlordState) -> dict[str, Any]:
         _log(f"[STATE: ROUTING] -> Node 3: Invoice Parser ({inv_data.get('parser_mode', 'Regex+GST')})"),
         _log(
             f"[EXTRACT] -> {inv_data['invoice_number']} | {len(inv_data['line_items'])} line item(s)"
-            f"{tax_note}{hsn_note}{gstin_note} | Billed Total: ${inv_data['billed_total']:,.2f}"
+            f"{tax_note}{hsn_note}{gstin_note} | Billed Total: {tax_sym}{inv_data['billed_total']:,.2f}"
         ),
     ]
     return {"invoice_data": inv_data, "step_logs": logs, "logs": logs}
@@ -1038,6 +1137,8 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
     gr_data = state["gr_data"]
     inv_data = state["invoice_data"]
     audit_mode = state.get("audit_mode", "3-Way Match")
+    # Every monetary string in the dispute draft and telemetry uses the workspace currency.
+    sym = _currency_sym(state.get("currency", "USD"))
 
     discrepancy = reconcile_three_way(po_data, gr_data, inv_data, audit_mode=audit_mode)
     po_id = po_data.get("po_number", "PO #8842")
@@ -1053,6 +1154,7 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
     sc = SCENARIOS.get(state.get("scenario_name", ""), {})
     gr_delivered = int(sc.get("gr_delivered_qty", 1) or 1)
     gr_expected = int(sc.get("gr_expected_qty", gr_delivered) or gr_delivered)
+    short_units = max(0, gr_expected - gr_delivered)
     policy_context: dict[str, Any] = {
         "po_total": float(po_amt),
         "invoice_total": float(inv_amt),
@@ -1098,7 +1200,7 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
     if chaos_hit:
         reason = (
             f"{gr_data['vision_summary']} "
-            + (f"Plus ${variance:,.2f} invoice variance detected." if variance > 0 else "Short-payment initiated.")
+            + (f"Plus {sym}{variance:,.2f} invoice variance detected." if variance > 0 else "Short-payment initiated.")
         )
         dispute_email = (
             f"Subject: SHORT-PAYMENT & VISION ALERT - {inv_id} ({po_id})\n\n"
@@ -1106,8 +1208,8 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
             f"Our automated {audit_mode} Vision Agent triggered an integrity exception on the "
             f"Goods Receipt for {po_id}:\n"
             f"  - {gr_data['vision_summary']}\n"
-            f"  - Billed Invoice Total: ${inv_amt:,.2f} vs Authorized PO: ${po_amt:,.2f}\n\n"
-            f"Payment is placed on SHORT-PAYMENT HOLD (${discrepancy['recovered']:,.2f} protected) pending valid proof of delivery.\n\n"
+            f"  - Billed Invoice Total: {sym}{inv_amt:,.2f} vs Authorized PO: {sym}{po_amt:,.2f}\n\n"
+            f"Payment is placed on SHORT-PAYMENT HOLD ({sym}{discrepancy['recovered']:,.2f} protected) pending valid proof of delivery.\n\n"
             f"Regards,\nAccounts Payable // Project Overlord"
         )
     elif policy_triggered_only:
@@ -1122,9 +1224,29 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
             f"Subject: POLICY EXCEPTION ({actions_str}) - {inv_id} (Ref: {po_id})\n\n"
             f"Dear {vendor} Billing Team,\n\n"
             f"Our automated {audit_mode} Policy Engine has flagged Invoice {inv_id} "
-            f"(${inv_amt:,.2f} against {po_id} authorized ${po_amt:,.2f}) for violating active enterprise rules:\n"
+            f"({sym}{inv_amt:,.2f} against {po_id} authorized {sym}{po_amt:,.2f}) for violating active enterprise rules:\n"
             f"{policy_summary_block}\n\n"
             f"Enforcement Action: {actions_str}. Payment is withheld pending compliance resolution.\n\n"
+            f"Regards,\nAccounts Payable // Project Overlord"
+        )
+    elif discrepancy["detected"] and short_units > 0 and variance > 0:
+        unit_word = "unit" if short_units == 1 else "units"
+        reason = (
+            f"Goods Receipt verifies only {gr_delivered} of {gr_expected} units delivered. "
+            f"Vendor billed {short_units} undelivered {unit_word} (\"{extra_label}\"), "
+            f"{sym}{variance:,.2f} above authorized {po_id}."
+        )
+        policy_note = f"\nTriggered Enterprise Policies:\n{policy_summary_block}\n" if policy_violations else ""
+        dispute_email = (
+            f"Subject: Short-Shipment Dispute - Invoice {inv_id} (Ref: {po_id})\n\n"
+            f"Dear {vendor} Billing Team,\n\n"
+            f"Our automated {audit_mode} has flagged Invoice {inv_id}. "
+            f"The Goods Receipt for {po_id} confirms {gr_delivered} of {gr_expected} units delivered, "
+            f"but the invoice bills {sym}{inv_amt:,.2f}, including {short_units} undelivered {unit_word} "
+            f"(\"{extra_label}\") worth {sym}{variance:,.2f}.\n"
+            f"{policy_note}\n"
+            f"Under the PO short-shipment clause, payment is limited to verified delivered units. "
+            f"Please issue a corrected invoice for {sym}{po_amt:,.2f} or provide proof of delivery for the remaining units.\n\n"
             f"Regards,\nAccounts Payable // Project Overlord"
         )
     elif discrepancy["detected"]:
@@ -1134,15 +1256,15 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
             f"Subject: Dispute - Invoice {inv_id} (Ref: {po_id})\n\n"
             f"Dear {vendor} Billing Team,\n\n"
             f"Our automated {audit_mode} has flagged Invoice {inv_id}. "
-            f"The billed amount (${inv_amt:,.2f}) exceeds the authorized {po_id} amount "
-            f"(${po_amt:,.2f}) by ${variance:,.2f} for an unauthorized \"{extra_label}\".\n"
+            f"The billed amount ({sym}{inv_amt:,.2f}) exceeds the authorized {po_id} amount "
+            f"({sym}{po_amt:,.2f}) by {sym}{variance:,.2f} for an unauthorized \"{extra_label}\".\n"
             f"{policy_note}\n"
-            f"Payment is on hold pending a corrected invoice for ${po_amt:,.2f}.\n\n"
+            f"Payment is on hold pending a corrected invoice for {sym}{po_amt:,.2f}.\n\n"
             f"Regards,\nAccounts Payable // Project Overlord"
         )
     else:
         reason = f"3-Way Match passed cleanly for {po_id} and {inv_id}."
-        dispute_email = f"3-WAY MATCH CLEARED — {po_id} (${po_amt:,.2f}) == {inv_id} (${inv_amt:,.2f})."
+        dispute_email = f"3-WAY MATCH CLEARED — {po_id} ({sym}{po_amt:,.2f}) == {inv_id} ({sym}{inv_amt:,.2f})."
 
     discrepancy["reason"] = reason
 
@@ -1153,8 +1275,9 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
     persist_global = state.get("persist_to_global_ledger", active_cid == storage.DEFAULT_CLIENT_ID)
     if active_cid != storage.DEFAULT_CLIENT_ID and "persist_to_global_ledger" not in state:
         persist_global = False
+    stored_run: dict[str, Any] = {}
     try:
-        storage.insert_audit_run(
+        stored_run = storage.insert_audit_run(
             active_cid,
             {
                 "po_id": po_id,
@@ -1192,18 +1315,24 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
     else:
         audit_receipt = {"audit_id": None}
 
+    if stored_run.get("id") and audit_receipt.get("audit_id"):
+        try:
+            storage.link_run_audit_uid(active_cid, stored_run["id"], str(audit_receipt["audit_id"]), db_path=scoped_db_path)
+        except Exception as exc:
+            print(f"[OVERLORD STORAGE ERROR] Could not link audit id: {type(exc).__name__}")
+
     if discrepancy["detected"]:
         if chaos_hit and variance > 0:
-            flag_msg = f"FLAG :: CHAOS VISION EXCEPTION + ${variance:,.2f} variance! Short-payment initiated."
+            flag_msg = f"FLAG :: CHAOS VISION EXCEPTION + {sym}{variance:,.2f} variance! Short-payment initiated."
         elif chaos_hit:
             flag_msg = f"FLAG :: {gr_data['vision_summary']}"
         elif policy_triggered_only:
             actions_str = ", ".join(
                 dict.fromkeys(str(v.get("action") or "FLAG_REVIEW") for v in policy_violations)
             )
-            flag_msg = f"FLAG :: Policy Engine exception ({actions_str}) triggered on {inv_id} (${inv_amt:,.2f})."
+            flag_msg = f"FLAG :: Policy Engine exception ({actions_str}) triggered on {inv_id} ({sym}{inv_amt:,.2f})."
         else:
-            flag_msg = f"FLAG :: Discrepancy detected! Invoice (${inv_amt:,.2f}) exceeds PO (${po_amt:,.2f}) by ${variance:,.2f}."
+            flag_msg = f"FLAG :: Discrepancy detected! Invoice ({sym}{inv_amt:,.2f}) exceeds PO ({sym}{po_amt:,.2f}) by {sym}{variance:,.2f}."
         logs = [
             _log(f"[STATE: AUDIT] -> Node 4: Cross-referencing PO, GR, and Invoice ({audit_mode})..."),
             _log(flag_msg),
@@ -1212,7 +1341,7 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
     else:
         logs = [
             _log(f"[STATE: AUDIT] -> Node 4: Cross-referencing PO, GR, and Invoice ({audit_mode})..."),
-            _log(f"PASS :: 3-Way Match verified (${inv_amt:,.2f} == ${po_amt:,.2f}). Cleared for Net-30 payment."),
+            _log(f"PASS :: 3-Way Match verified ({sym}{inv_amt:,.2f} == {sym}{po_amt:,.2f}). Cleared for Net-30 payment."),
         ]
 
     for v in policy_violations:
@@ -1354,24 +1483,58 @@ def _build_xai_fallback_reply(
     variance = round(max(inv_amt - po_amt, 0.0), 2)
     extra_label = audit_ctx.get("extra_label", "Setup Fee")
     chaos_triggered = bool(audit_ctx.get("chaos_triggered", False))
+    try:
+        short_units = int(audit_ctx.get("short_shipped_units", 0) or 0)
+    except (TypeError, ValueError):
+        short_units = 0
+    charge_desc = (
+        f"{short_units} undelivered unit(s) billed as '{extra_label}'"
+        if short_units > 0
+        else f"an unauthorized '{extra_label}'"
+    )
 
-    if "450" in msg:
+    money_m = re.search(r"\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", msg)
+    is_hypothetical = (
+        money_m is not None
+        and re.search(r"\bif\b", msg)
+        and re.search(r"\b(?:invoice|bill|billed|total|amount)\b", msg)
+    )
+    if is_hypothetical:
+        hypo = float(money_m.group(1).replace(",", ""))
+        delta = round(hypo - po_amt, 2)
+        if delta > 0:
+            return (
+                f"If the invoice billed ${hypo:,.2f} against {po_id}'s authorized cap of ${po_amt:,.2f}, "
+                f"the 3-Way Match would **FLAG** a ${delta:,.2f} overcharge and place the excess on dispute hold."
+            )
+        under_note = (
+            f" (leaving a ${abs(delta):,.2f} under-bill note for AP review rather than triggering a dispute hold)"
+            if delta < 0
+            else " (exact match, $0.00 variance)"
+        )
         return (
-            f"If the invoice billed $450.00 against {po_id}'s authorized cap of ${po_amt:,.2f}, "
-            "the 3-Way Match would **PASS** the spend ceiling with no overcharge (leaving a $50.00 under-bill "
-            "note for AP review rather than triggering a dispute hold)."
+            f"If the invoice billed ${hypo:,.2f} against {po_id}'s authorized cap of ${po_amt:,.2f}, "
+            f"the 3-Way Match would **PASS** the spend ceiling with no overcharge{under_note}. "
+            "Active policy rules would still be evaluated on the new total."
         )
 
     if any(k in msg for k in ("memo", "approval", "approving", "approve")):
         return (
             f"**Internal AP Payment Memo ({inv_id} / {po_id}):** "
-            f"Payment of the base **${po_amt:,.2f}** contracted amount for the authorized license is hereby **APPROVED** "
+            f"Payment of the base **${po_amt:,.2f}** contracted amount for the authorized line items is hereby **APPROVED** "
             f"per {po_id} and verified Goods Receipt ({gr_text}). "
-            f"However, the unauthorized **${variance:,.2f} '{extra_label}'** surcharge is **REJECTED** and withheld pending vendor credit memo."
+            + (
+                ""
+                if variance <= 0
+                else f"However, the **${variance:,.2f}** billed for {short_units} undelivered unit(s) ('{extra_label}') is **REJECTED** "
+                "and withheld until proof of delivery or a corrected invoice is received."
+                if short_units > 0
+                else f"However, the unauthorized **${variance:,.2f} '{extra_label}'** surcharge is **REJECTED** and withheld pending vendor credit memo."
+            )
         )
 
     if any(k in msg for k in ("about", "summarize", "summary")):
-        fee_note = f", which includes an unauthorized '{extra_label}' (${variance:,.2f})" if variance > 0 else ""
+        fee_note = f", which includes {charge_desc} (${variance:,.2f})" if variance > 0 else ""
         return (
             f"Invoice **{inv_id}** (referencing {po_id}) bills a total of **${inv_amt:,.2f}** "
             f"for {len(inv_parsed['line_items'])} line item(s){fee_note}."
@@ -1449,8 +1612,8 @@ def _build_xai_fallback_reply(
             )
             policy_note = f" Policy Engine also triggered: {summary_rules}."
         return (
-            f"The Purchase Order ({po_id}) authorized a flat fee of ${po_amt:,.2f}. "
-            f"The Vendor Invoice ({inv_id}) billed ${inv_amt:,.2f}, citing an unauthorized '{extra_label}'. "
+            f"The Purchase Order ({po_id}) authorized a maximum of ${po_amt:,.2f}. "
+            f"The Vendor Invoice ({inv_id}) billed ${inv_amt:,.2f}, including {charge_desc}. "
             f"Therefore, an overcharge of ${variance:,.2f} was detected.{policy_note}"
         )
 
@@ -1560,22 +1723,37 @@ def chat_with_auditor(
         except Exception as exc:
             reply = f"Auditor recovered safely from an input error: {exc}"
 
+    # Answers are drafted with USD figures; render them in the workspace currency.
+    reply = _localize_currency(reply, ctx.get("currency"))
     norm_history.append({"role": "user", "content": text})
     norm_history.append({"role": "assistant", "content": reply})
     return norm_history, ""
 
 
-UPI_PAYMENT_STRING = "upi://pay?pa=9458175464@yesfam&pn=ProjectOverlord&am=500.00&cu=INR"
+# The payee of the settlement preview is deployment configuration, never a personal
+# identifier committed to source. The default is a non-routable demo handle.
+DEFAULT_UPI_ID = "demo@overlord"
 
 
-def generate_upi_qr_image() -> tuple[str | None, bool]:
+def upi_payee() -> str:
+    """Configured UPI payee (OVERLORD_UPI_ID), falling back to the demo handle."""
+    return (os.environ.get("OVERLORD_UPI_ID") or DEFAULT_UPI_ID).strip() or DEFAULT_UPI_ID
+
+
+def upi_payment_string(amount: float = 0.0) -> str:
+    """Build the UPI collect URI shown in the simulated settlement panel."""
+    name = (os.environ.get("OVERLORD_UPI_NAME") or "ProjectOverlord").strip() or "ProjectOverlord"
+    return f"upi://pay?pa={upi_payee()}&pn={name}&am={float(amount):.2f}&cu=INR"
+
+
+def generate_upi_qr_image(amount: float = 0.0) -> tuple[str | None, bool]:
     """Generate a local UPI QR code PNG via qrcode; returns (path_or_none, used_fallback)."""
     out_path = os.path.join(tempfile.gettempdir(), "overlord_upi_qr.png")
     try:
         import qrcode  # type: ignore
 
         qr = qrcode.QRCode(version=2, box_size=8, border=2)
-        qr.add_data(UPI_PAYMENT_STRING)
+        qr.add_data(upi_payment_string(amount))
         qr.make(fit=True)
         img = qr.make_image(fill_color="#1B1B19", back_color="#FFFFFF")
         img.save(out_path)
@@ -1585,17 +1763,18 @@ def generate_upi_qr_image() -> tuple[str | None, bool]:
 
 
 def open_upi_checkout(audit_ctx: Any) -> tuple[Any, Any, Any, Any]:
-    """Reveal the UPI checkout panel with dynamically generated QR code (or string fallback)."""
-    qr_path, failed = generate_upi_qr_image()
+    """Reveal the simulated settlement panel with a generated QR code (or string fallback)."""
     ctx = audit_ctx if isinstance(audit_ctx, dict) else {}
     amt = float(ctx.get("po_amount", 500.00) or 500.00)
+    sym = _currency_sym(ctx.get("currency"))
+    qr_path, failed = generate_upi_qr_image(amt)
     return (
         gr.update(visible=True),
         gr.update(value=qr_path, visible=not failed),
-        gr.update(value=UPI_PAYMENT_STRING, visible=failed),
+        gr.update(value=upi_payment_string(amt), visible=failed),
         (
             '<div class="ov-dispatch-idle">'
-            f"APPROVED SETTLEMENT: ${amt:,.2f} // Placeholder Donation Mode Active"
+            f"APPROVED SETTLEMENT: {sym}{amt:,.2f} // SIMULATED COLLECT REQUEST — NO FUNDS MOVE"
             "</div>"
         ),
     )
@@ -1605,17 +1784,22 @@ def simulate_payment_success(audit_ctx: Any) -> tuple[str, list[list[Any]], str]
     """Mark payment successful regardless of scan status and seal ledger."""
     ctx = audit_ctx if isinstance(audit_ctx, dict) else {}
     cid = _resolve_client_id(ctx.get("client_id"))
+    sym = _currency_sym(ctx.get("currency") or _client_currency(cid))
+    try:
+        amt = round(float(ctx.get("po_amount", 500.00) or 500.00), 2)
+    except (TypeError, ValueError):
+        amt = 500.00
     settlement_record = {
         "event": "OVERLORD_AUDIT",
         "po_id": ctx.get("po_id", "PO #8842"),
         "invoice_id": ctx.get("inv_id", "INV-2024-001"),
         "vendor": ctx.get("vendor_name", ""),
         "audit_mode": "UPI Settlement",
-        "po_authorized": 500.00,
-        "invoice_billed": 500.00,
+        "po_authorized": amt,
+        "invoice_billed": amt,
         "variance": 0.00,
         "recovered": 0.00,
-        "status": "PAID ($500.00)",
+        "status": f"PAID ({sym}{amt:,.2f})",
         "violations": [],
     }
     try:
@@ -1627,28 +1811,34 @@ def simulate_payment_success(audit_ctx: Any) -> tuple[str, list[list[Any]], str]
     except Exception:
         pass
     try:
-        gr.Info("Payment of $500.00 successful. Ledger updated.")
+        gr.Info(f"Payment of {sym}{amt:,.2f} successful. Ledger updated.")
     except Exception:
         pass
     rows, _ = build_ledger_rows_and_total(cid)
     banner = (
         '<div class="ov-dispatch-success">'
-        '<div class="ov-dispatch-title">Payment of $500.00 successful. Ledger updated.</div>'
-        '<div class="ov-dispatch-sub">UPI SETTLEMENT LOGGED // 9458175464@yesfam</div>'
+        f'<div class="ov-dispatch-title">Payment of {sym}{amt:,.2f} successful. Ledger updated.</div>'
+        f'<div class="ov-dispatch-sub">UPI SETTLEMENT LOGGED // SIMULATED COLLECT // {escape(upi_payee())}</div>'
         "</div>"
     )
     return banner, rows, render_ledger_kpi_html(cid)
 
 
-def calculate_cfo_roi(monthly_invoices: float, avg_invoice_val: float, error_rate_pct: float) -> str:
+def calculate_cfo_roi(
+    monthly_invoices: float,
+    avg_invoice_val: float,
+    error_rate_pct: float,
+    currency: str = "USD",
+) -> str:
     """Compute annual AP leakage savings for the CFO Boardroom tab."""
     monthly_spend = float(monthly_invoices) * float(avg_invoice_val)
     monthly_savings = monthly_spend * (float(error_rate_pct) / 100.0)
     annual_savings = monthly_savings * 12.0
+    sym = _currency_sym(currency)
     return (
-        f"## Project Overlord will save you **${annual_savings:,.0f}** annually.\n\n"
-        f"- **Monthly AP Spend Audited:** `${monthly_spend:,.0f}`\n"
-        f"- **Monthly Leakage Prevented:** `${monthly_savings:,.0f}`\n"
+        f"## Project Overlord will save you **{sym}{annual_savings:,.0f}** annually.\n\n"
+        f"- **Monthly AP Spend Audited:** `{sym}{monthly_spend:,.0f}`\n"
+        f"- **Monthly Leakage Prevented:** `{sym}{monthly_savings:,.0f}`\n"
         f"- **Assumed Audit Volume:** `{int(monthly_invoices):,}` invoices / month at `{error_rate_pct:.1f}%` discrepancy rate"
     )
 
@@ -1669,7 +1859,8 @@ def send_dispute_to_vendor(
     saved = float(ctx.get("recovered", 100.00) or 100.00)
     if saved <= 0:
         saved = 100.00
-    saved_disp = f"${int(saved):,}" if saved.is_integer() else f"${saved:,.2f}"
+    sym = _currency_sym(ctx.get("currency"))
+    saved_disp = f"{sym}{int(saved):,}" if saved.is_integer() else f"{sym}{saved:,.2f}"
     # Mock scale: 5,000 invoices/month at 2.0% discrepancy rate * 12 months
     annual_scale = int(round(saved * 5000 * 0.02 * 12))
 
@@ -1687,14 +1878,14 @@ def send_dispute_to_vendor(
     try:
         gr.Info(
             f"Dispute sent. You just saved {saved_disp}. "
-            f"At your current scale, this amounts to ${annual_scale:,} saved this year."
+            f"At your current scale, this amounts to {sym}{annual_scale:,} saved this year."
         )
     except Exception:
         pass
     banner_html = (
         '<div class="ov-dispatch-success">'
         '<div class="ov-dispatch-title">[SUCCESS] Dispute dispatched to vendor via API. Funds secured.</div>'
-        f'<div class="ov-dispatch-sub">IMMUTABLE LEDGER SEALED // {ts} // ANNUALIZED SCALE IMPACT: ${annual_scale:,}/YR</div>'
+        f'<div class="ov-dispatch-sub">IMMUTABLE LEDGER SEALED // {ts} // ANNUALIZED SCALE IMPACT: {sym}{annual_scale:,}/YR</div>'
         "</div>"
     )
     return banner_html, gr.update(value="Dispute Dispatched ✓")
@@ -3053,6 +3244,80 @@ ul.options li.item:hover, ul.options .item:hover, ul.options li.item.active, .op
     .ov-agent-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .ov-metrics-bar { grid-template-columns: 1fr; }
 }
+
+/* ============================================================ */
+/* Landing / homepage                                            */
+/* ============================================================ */
+.ov-landing-wrap {
+    max-width: 920px;
+    margin: 0 auto;
+    padding: 48px 24px 72px;
+}
+.ov-landing-hero { text-align: center; margin-bottom: 40px; }
+.ov-landing-eyebrow {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-family: "JetBrains Mono", monospace; font-size: 11.5px; letter-spacing: 0.08em;
+    color: var(--ov-accent); text-transform: uppercase; margin-bottom: 18px;
+}
+.ov-landing-eyebrow .ov-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ov-accent-dot); display: inline-block; }
+.ov-landing-title {
+    font-family: "Newsreader", serif; font-weight: 500; font-size: 46px; line-height: 1.08;
+    color: var(--ov-text-bright); margin: 0 0 16px;
+}
+.ov-landing-title em { font-style: italic; color: var(--ov-accent); }
+.ov-landing-sub {
+    font-size: 17px; line-height: 1.55; color: var(--ov-text-muted);
+    max-width: 640px; margin: 0 auto;
+}
+.ov-landing-sequence {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px;
+    margin: 36px 0;
+}
+.ov-landing-seq-card {
+    background: var(--ov-panel); border: 1px solid var(--ov-border); padding: 16px 14px;
+    text-align: center;
+}
+.ov-landing-seq-num { font-family: "JetBrains Mono", monospace; font-size: 11px; color: var(--ov-accent); margin-bottom: 6px; }
+.ov-landing-seq-label { font-weight: 600; font-size: 14.5px; color: var(--ov-text); margin-bottom: 4px; }
+.ov-landing-seq-desc { font-size: 12.5px; color: var(--ov-text-dim); line-height: 1.4; }
+.ov-landing-features {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px;
+    margin: 36px 0 44px;
+}
+.ov-landing-feature {
+    border-left: 3px solid var(--ov-accent); padding: 4px 0 4px 14px;
+}
+.ov-landing-feature .ft-title { font-weight: 600; font-size: 14.5px; color: var(--ov-text); margin-bottom: 3px; }
+.ov-landing-feature .ft-desc { font-size: 13px; color: var(--ov-text-muted); line-height: 1.5; }
+.ov-landing-cta-row { display: flex; justify-content: center; margin-bottom: 18px; }
+.ov-landing-launch-btn {
+    font-size: 16px !important; font-weight: 600 !important; padding: 14px 34px !important;
+    background: var(--ov-cta-bg) !important; color: var(--ov-cta-fg) !important; border: none !important;
+    max-width: 320px;
+}
+.ov-landing-launch-btn:hover { background: var(--ov-cta-hover) !important; }
+.ov-landing-sample-label {
+    text-align: center; font-size: 12.5px; color: var(--ov-text-dim); margin: 6px 0 8px;
+}
+.ov-landing-samples { justify-content: center !important; gap: 10px !important; flex-wrap: wrap !important; margin-bottom: 18px !important; }
+.ov-landing-samples > * { flex: 0 1 auto !important; min-width: 0 !important; }
+.ov-landing-footnote {
+    text-align: center; font-family: "JetBrains Mono", monospace; font-size: 11px;
+    color: var(--ov-text-dim); letter-spacing: 0.04em;
+}
+@media (max-width: 760px) {
+    /* Phone widths: the decorative tag next to the theme switch was being squeezed into a
+       one-word-per-line column under the switch. Drop it and let the switch fill the row. */
+    .ov-theme-bar > *:has(.ov-theme-bar-tag) { display: none !important; }
+    .ov-theme-bar { justify-content: center !important; }
+    .ov-theme-switch, .ov-theme-switch > div { flex: 1 1 100% !important; width: 100% !important; }
+    .ov-theme-switch .wrap,
+    .ov-theme-switch [data-testid="radio-group"] { display: flex !important; justify-content: space-between !important; width: 100% !important; }
+    .ov-landing-wrap { padding: 24px 16px 40px; }
+    .ov-landing-sequence { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .ov-landing-features { grid-template-columns: 1fr; }
+    .ov-landing-title { font-size: 32px; }
+}
 """
 
 
@@ -3063,8 +3328,9 @@ ul.options li.item:hover, ul.options .item:hover, ul.options li.item.active, .op
 def render_topbar_html(
     recovered_amount: float = 0.0,
     flash: bool = False,
-    status_text: str = "GYANSUTR RAG + LANGGRAPH // PS-BA1 ARMED",
+    status_text: str = "AUDIT ENGINE ARMED",
     policy_exception: bool = False,
+    currency: str = "USD",
 ) -> str:
     cls_parts = ["ov-impact-box"]
     if flash:
@@ -3073,10 +3339,11 @@ def render_topbar_html(
         cls_parts.append("ov-impact-box--policy")
     cls = " ".join(cls_parts)
     label = "POLICY EXCEPTION (PAYMENT BLOCKED)" if policy_exception else "Financial Impact"
+    sym = _currency_sym(currency)
     value = (
-        f"RED HOLD // DO NOT PAY — TOTAL RECOVERED: ${recovered_amount:,.2f}"
+        f"RED HOLD // DO NOT PAY — TOTAL RECOVERED: {sym}{recovered_amount:,.2f}"
         if policy_exception
-        else f"TOTAL RECOVERED: ${recovered_amount:,.2f}"
+        else f"TOTAL RECOVERED: {sym}{recovered_amount:,.2f}"
     )
     return f"""
     <div class="ov-topbar">
@@ -3130,9 +3397,9 @@ def render_metrics_bar_html(
     """
 
 
-def render_po_html_from_text(po_text: str, highlight: bool = False) -> str:
-    po = parse_po_document(po_text, use_llm=False)
-    curr_sym = {"USD": "$", "INR": "₹", "EUR": "€", "GBP": "£"}.get(str(po.get("currency") or "USD"), "$")
+def render_po_html_from_text(po_text: str, highlight: bool = False, currency: str = "USD") -> str:
+    po = parse_po_document(po_text, use_llm=False, default_currency=currency)
+    curr_sym = _currency_sym(po.get("currency") or currency)
     amt_str = f"{curr_sym}{po['authorized_amount']:,.2f}"
     total_html = f'<span class="hl-ok">{amt_str}</span>' if highlight else amt_str
     rows_html = "".join(
@@ -3170,9 +3437,10 @@ def render_invoice_html_from_text(
     annotated_items: list[dict[str, Any]] | None = None,
     flagged: bool = False,
     cleared: bool = False,
+    currency: str = "USD",
 ) -> str:
-    inv = parse_invoice_document(inv_text, apply_tax=apply_tax, use_llm=False)
-    curr_sym = {"USD": "$", "INR": "₹", "EUR": "€", "GBP": "£"}.get(str(inv.get("currency") or "USD"), "$")
+    inv = parse_invoice_document(inv_text, apply_tax=apply_tax, use_llm=False, default_currency=currency)
+    curr_sym = _currency_sym(inv.get("currency") or currency)
     items = annotated_items if annotated_items is not None else [
         {**i, "flagged": False} for i in inv["line_items"]
     ]
@@ -3244,28 +3512,30 @@ def render_findings_html(
     reason: str = "",
     chaos_triggered: bool = False,
     policy_violations: list[dict[str, Any]] | None = None,
+    currency: str = "USD",
 ) -> str:
     if state == "idle":
         return '<div class="findings-idle">AUDIT FINDINGS :: Awaiting LangGraph execution...</div>'
     if state == "scanning":
         return '<div class="findings-idle">AUDIT FINDINGS :: Cross-referencing PO, GR, and Invoice...</div>'
     violations = policy_violations or []
+    sym = _currency_sym(currency)
     if not chaos_triggered and variance <= 0 and not violations:
         return (
             '<div class="findings-idle" style="background:var(--ov-green-bg);border-color:var(--ov-green-border);'
             'border-left:4px solid var(--ov-green);color:var(--ov-text);">'
-            '<strong style="color:var(--ov-green);">3-WAY MATCH VERIFIED: CLEARED FOR PAYMENT ($0.00 VARIANCE)</strong><br>'
+            f'<strong style="color:var(--ov-green);">3-WAY MATCH VERIFIED: CLEARED FOR PAYMENT ({sym}0.00 VARIANCE)</strong><br>'
             'All line items and Goods Receipt quantities match the authorized PO.'
             "</div>"
         )
     if chaos_triggered and variance > 0:
-        headline = f"VISION ALERT + ${variance:,.2f} OVERCHARGE"
+        headline = f"VISION ALERT + {sym}{variance:,.2f} OVERCHARGE"
     elif chaos_triggered:
         headline = "VISION ALERT: SHORT-PAYMENT INITIATED"
     elif variance > 0 and violations:
-        headline = f"DISCREPANCY DETECTED: ${variance:,.2f} OVERCHARGE // POLICY EXCEPTION (PAYMENT BLOCKED)"
+        headline = f"DISCREPANCY DETECTED: {sym}{variance:,.2f} OVERCHARGE // POLICY EXCEPTION (PAYMENT BLOCKED)"
     elif variance > 0:
-        headline = f"DISCREPANCY DETECTED: ${variance:,.2f} OVERCHARGE"
+        headline = f"DISCREPANCY DETECTED: {sym}{variance:,.2f} OVERCHARGE"
     else:
         actions = ", ".join(dict.fromkeys(str(v.get("action") or "POLICY_HOLD") for v in violations))
         headline = f"DISCREPANCY DETECTED // POLICY EXCEPTION (PAYMENT BLOCKED) — {escape(actions)}"
@@ -3363,8 +3633,22 @@ def _esc_html(value: Any) -> str:
 
 
 def _currency_sym(currency: str | None) -> str:
-    code = (currency or "USD").upper()
-    return {"USD": "$", "INR": "INR ", "EUR": "EUR ", "GBP": "GBP "}.get(code, f"{code} ")
+    """Display prefix for a workspace currency (glyph for the majors, ISO code otherwise)."""
+    return structured_parser.currency_symbol(currency or "USD")
+
+
+def _client_currency(client_id: str | None = None) -> str:
+    """ISO currency code stored on a client workspace (USD when unset)."""
+    meta = storage.get_client(_resolve_client_id(client_id)) or {}
+    return structured_parser.normalize_currency(meta.get("currency"))
+
+
+def _localize_currency(text: str, currency: str | None) -> str:
+    """Swap `$` for the workspace symbol in prose that was drafted in USD."""
+    sym = _currency_sym(currency)
+    if not text or sym == "$":
+        return text
+    return text.replace("$", sym)
 
 
 def _resolve_client_id(client_id: str | None = None) -> str:
@@ -3453,6 +3737,10 @@ def render_batch_client_banner_html(client_id: str | None = None) -> str:
 # 9. STREAMING AUDIT GENERATOR (WITH HARDENED SAFETY NETS)
 # ==============================================================================
 
+# Process-wide defaults only. Per-session values (the active client workspace, chaos mode and
+# LLM backend) arrive through the Gradio components that hold them and are passed per call;
+# handlers must never write a request's choice back here, or concurrent sessions on different
+# client workspaces would inherit each other's context.
 _RUNTIME_STATE = {
     "chaos_mode": False,
     "llm_backend": "Auto (Gemini → Local Ollama)",
@@ -3485,10 +3773,49 @@ def run_audit(
     sc = SCENARIOS.get(scenario_name, SCENARIOS[DEFAULT_SCENARIO])
     live_po_text = (po_text_input or "").strip() or sc["po_text"]
     live_inv_text = (inv_text_input or "").strip() or sc["inv_text"]
-    custom_rule = _extract_custom_rule(custom_rule_text, custom_rule_file)
     active_cid = _resolve_client_id(client_id)
-    if client_id:
-        _RUNTIME_STATE["active_client_id"] = active_cid
+    client_currency = _client_currency(active_cid)
+    sym = _currency_sym(client_currency)
+
+    if not live_po_text or not live_inv_text:
+        # Functional-app guard: never silently substitute canned demo content for a
+        # user who provided nothing. Block the run and ask for real input instead.
+        missing = " and ".join(
+            label for label, text in (("a Purchase Order", live_po_text), ("a Vendor Invoice", live_inv_text)) if not text
+        )
+        warning_html = (
+            '<div class="findings-idle" style="background:var(--ov-amber-bg);border-color:var(--ov-amber-border);'
+            'border-left:4px solid var(--ov-amber);color:var(--ov-text);">'
+            f'<strong style="color:var(--ov-amber);">INPUT REQUIRED</strong><br>'
+            f"Paste or upload {missing} (or pick a sample scenario) before running the audit."
+            "</div>"
+        )
+        yield (
+            gr.update(interactive=True, value="Execute 3-Way Match"),
+            gr.update(),
+            gr.update(),
+            f"[{_ts()}] VALIDATION :: Missing {missing}. Audit not started.",
+            warning_html,
+            gr.update(),
+            render_po_html_from_text(live_po_text, highlight=False, currency=client_currency),
+            render_invoice_html_from_text(
+                live_inv_text, audit_mode, apply_tax=apply_tax, flagged=False, currency=client_currency
+            ),
+            gr.update(),
+            {"executed": False},
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr_image or DEFAULT_GR_IMAGE_PATH,
+            "",
+        )
+        return
+
+    custom_rule = _extract_custom_rule(custom_rule_text, custom_rule_file)
+    # `active_cid` stays local to this run: the client workspace belongs to the session that
+    # submitted the audit, not to the process.
     active_policies = policies if policies is not None else _active_policies_for_client(active_cid)
     active_rules = active_policies.get("rules", []) if isinstance(active_policies, dict) else (active_policies or [])
     init_logs: list[str] = []
@@ -3499,13 +3826,15 @@ def run_audit(
     # Immediate frame 0: disable Execute button
     yield (
         gr.update(interactive=False, value="Executing Pipeline..."),
-        render_topbar_html(recovered_amount=0.0, flash=False),
+        render_topbar_html(recovered_amount=0.0, flash=False, currency=client_currency),
         render_metrics_bar_html(),
         "\n".join(init_logs),
         render_findings_html("scanning"),
         "",
-        render_po_html_from_text(live_po_text, highlight=False),
-        render_invoice_html_from_text(live_inv_text, audit_mode, apply_tax=apply_tax, flagged=False),
+        render_po_html_from_text(live_po_text, highlight=False, currency=client_currency),
+        render_invoice_html_from_text(
+            live_inv_text, audit_mode, apply_tax=apply_tax, flagged=False, currency=client_currency
+        ),
         render_vision_badge_html(),
         {"executed": False},
         [],
@@ -3537,6 +3866,7 @@ def run_audit(
         "policy_violations": [],
         "audit_id": None,
         "client_id": active_cid,
+        "currency": client_currency,
         "step_logs": [],
         "logs": [],
     }
@@ -3599,6 +3929,7 @@ def run_audit(
                         "inv_id": inv_data.get("invoice_number", sc["inv_id"]),
                         "vendor": po_data.get("vendor", sc["vendor"]),
                         "client_id": active_cid,
+                        "currency": client_currency,
                         "vendor_name": po_data.get("vendor", sc["vendor"]),
                         "audit_mode": audit_mode,
                         "scenario_name": scenario_name,
@@ -3644,7 +3975,7 @@ def run_audit(
                     ledger_rows, _ = build_ledger_rows_and_total(active_cid)
                     active_gr_img = gr_data.get("image_path") or gr_image or DEFAULT_GR_IMAGE_PATH
                     variance_disp = (
-                        f"+${variance:,.2f}"
+                        f"+{sym}{variance:,.2f}"
                         if (flagged and variance > 0)
                         else (
                             "VISION HOLD"
@@ -3652,7 +3983,7 @@ def run_audit(
                             else (
                                 "POLICY HOLD"
                                 if flagged
-                                else ("$0.00" if is_done else "--")
+                                else (f"{sym}0.00" if is_done else "--")
                             )
                         )
                     )
@@ -3665,15 +3996,16 @@ def run_audit(
                             status_text=(
                                 "POLICY ENGINE // PAYMENT BLOCKED"
                                 if p_violations
-                                else "GYANSUTR RAG + LANGGRAPH // PS-BA1 ARMED"
+                                else "AUDIT ENGINE ARMED"
                             ),
                             policy_exception=bool(p_violations),
+                            currency=client_currency,
                         ),
                         render_metrics_bar_html(
-                            po_authorized=f"${po_amt:,.2f}" if has_po else "--",
+                            po_authorized=f"{sym}{po_amt:,.2f}" if has_po else "--",
                             gr_verified=gr_ver,
                             gr_state=gr_st,
-                            invoice_billed=f"${inv_amt:,.2f}" if has_inv else "--",
+                            invoice_billed=f"{sym}{inv_amt:,.2f}" if has_inv else "--",
                             variance=variance_disp,
                             variance_state="alert" if flagged else "neutral",
                         ),
@@ -3684,9 +4016,10 @@ def run_audit(
                             reason=disc.get("reason", ""),
                             chaos_triggered=chaos_hit,
                             policy_violations=p_violations,
+                            currency=client_currency,
                         ),
                         snapshot.get("dispute_email", ""),
-                        render_po_html_from_text(live_po_text, highlight=has_po),
+                        render_po_html_from_text(live_po_text, highlight=has_po, currency=client_currency),
                         render_invoice_html_from_text(
                             live_inv_text,
                             audit_mode,
@@ -3694,6 +4027,7 @@ def run_audit(
                             annotated_items=disc.get("annotated_inv_items"),
                             flagged=flagged and (variance > 0 or bool(p_violations)),
                             cleared=(is_done and not flagged),
+                            currency=client_currency,
                         ),
                         vision_badge,
                         audit_ctx,
@@ -3715,13 +4049,15 @@ def run_audit(
         ledger_rows, _ = build_ledger_rows_and_total(active_cid)
         yield (
             gr.update(interactive=True, value="Execute 3-Way Match"),
-            render_topbar_html(recovered_amount=0.0, flash=False),
+            render_topbar_html(recovered_amount=0.0, flash=False, currency=client_currency),
             render_metrics_bar_html(),
             "\n".join(cumulative_logs),
             render_findings_html("idle"),
             "",
-            render_po_html_from_text(live_po_text, highlight=False),
-            render_invoice_html_from_text(live_inv_text, audit_mode, apply_tax=apply_tax, flagged=False),
+            render_po_html_from_text(live_po_text, highlight=False, currency=client_currency),
+            render_invoice_html_from_text(
+                live_inv_text, audit_mode, apply_tax=apply_tax, flagged=False, currency=client_currency
+            ),
             render_vision_badge_html(),
             {"executed": False},
             [],
@@ -4153,10 +4489,17 @@ def apply_approved_improvement_draft(editor_text: str, *audit_args: Any) -> Gene
         yield (updated_json, banner, *frame)
 
 
-def on_client_change(selected_client_id: str | None) -> tuple[Any, ...]:
+def _request_user(request: gr.Request | None) -> str | None:
+    return getattr(request, "username", None) if request is not None else None
+
+
+def on_client_change(selected_client_id: str | None, request: gr.Request = None) -> tuple[Any, ...]:
     """Switch active client workspace and reload scoped policies and Compliance Ledger."""
     cid = _resolve_client_id(selected_client_id)
-    _RUNTIME_STATE["active_client_id"] = cid
+    if not auth.can_access(_request_user(request), cid):
+        denied = [gr.update()] * 7
+        denied[5] = "⛔ Your login does not have access to that client workspace."
+        return tuple(denied)
     pol = _active_policies_for_client(cid)
     editor_text = json.dumps(pol, indent=2, ensure_ascii=False)
     status_md = _format_policy_status_md(pol, client_id=cid)
@@ -4174,8 +4517,12 @@ def on_client_change(selected_client_id: str | None) -> tuple[Any, ...]:
     )
 
 
-def on_create_client(client_name: str, currency: str = "USD") -> tuple[Any, ...]:
+def on_create_client(client_name: str, currency: str = "USD", request: gr.Request = None) -> tuple[Any, ...]:
     """Create a new isolated client workspace and switch UI components to it."""
+    if not auth.can_create_clients(_request_user(request)):
+        denied = [gr.update()] * 8
+        denied[1] = "⛔ Only administrator logins can create client workspaces."
+        return tuple(denied)
     clean_name = (client_name or "").strip()
     if not clean_name:
         return (
@@ -4191,7 +4538,6 @@ def on_create_client(client_name: str, currency: str = "USD") -> tuple[Any, ...]
     cid = storage.normalize_client_id(clean_name)
     created = storage.upsert_client(cid, clean_name, (currency or "USD").strip().upper() or "USD")
     cid = created["client_id"]
-    _RUNTIME_STATE["active_client_id"] = cid
     pol = _active_policies_for_client(cid)
     rows, _ = build_ledger_rows_and_total(cid)
     return (
@@ -4450,13 +4796,19 @@ def handle_toggle_inbox_watcher(
     )
 
 
-def _on_demo_load() -> tuple[Any, ...]:
+def _on_demo_load(request: gr.Request = None) -> tuple[Any, ...]:
     """Initialize sidebar client workspace, policy editor, ledger, and batch banner on page load."""
-    cid = _resolve_client_id(None)
+    user = _request_user(request)
+    choices = [c for c in _client_dropdown_choices() if auth.can_access(user, c[1])]
+    # Always start a fresh session on the default workspace; never on whatever workspace the
+    # last request happened to touch.
+    cid = storage.DEFAULT_CLIENT_ID
+    if choices and not auth.can_access(user, cid):
+        cid = choices[0][1]
     pol = _active_policies_for_client(cid)
     rows, _ = build_ledger_rows_and_total(cid)
     return (
-        gr.update(choices=_client_dropdown_choices(), value=cid),
+        gr.update(choices=choices or _client_dropdown_choices(), value=cid),
         json.dumps(pol, indent=2, ensure_ascii=False),
         _format_policy_status_md(pol, client_id=cid),
         render_storage_status_html(),
@@ -4470,13 +4822,160 @@ def _on_demo_load() -> tuple[Any, ...]:
 # 10. GRADIO 6.32.0 MISSION CONTROL UI
 # ==============================================================================
 
+
+# ------------------------------------------------------------------------------
+# Review queue: held invoices awaiting an approve / reject decision
+# ------------------------------------------------------------------------------
+
+REVIEW_QUEUE_HEADERS = ["Run", "Timestamp (UTC)", "PO", "Invoice", "Vendor", "Billed", "Variance", "Holds", "Decision"]
+
+
+def review_queue_rows(client_id: str | None = None, include_decided: bool = False) -> list[list[Any]]:
+    cid = _resolve_client_id(client_id)
+    rows: list[list[Any]] = []
+    for item in storage.list_review_queue(cid, include_decided=include_decided):
+        decision = item.get("decision") or {}
+        holds = ", ".join(
+            str(v.get("rule_id") or v.get("id") or "POLICY") for v in (item.get("violations") or [])
+        ) or ("MATCH-EXCEPTION" if str(item.get("status", "")).upper() == "FLAGGED" else "")
+        rows.append([
+            item["id"],
+            str(item.get("timestamp", ""))[:19].replace("T", " "),
+            item.get("po_id", ""),
+            item.get("invoice_id", ""),
+            item.get("vendor", ""),
+            f"${float(item.get('invoice_billed') or 0):,.2f}",
+            f"${float(item.get('variance') or 0):,.2f}",
+            holds,
+            str(decision.get("decision", "pending")).upper(),
+        ])
+    return rows
+
+
+def refresh_review_queue(client_id: str | None, include_decided: bool) -> tuple[list[list[Any]], str]:
+    rows = review_queue_rows(client_id, bool(include_decided))
+    pending = sum(1 for r in rows if r[-1] == "PENDING")
+    note = f"**{pending} held invoice(s) awaiting review.**" if pending else "No held invoices are waiting for review."
+    return rows, note
+
+
+def submit_review_decision(
+    client_id: str | None, run_id: Any, decision: str, note: str, include_decided: bool
+) -> tuple[list[list[Any]], str]:
+    """Record approve/reject for a held run and pass it on as a labelled reviewer outcome."""
+    cid = _resolve_client_id(client_id)
+    try:
+        rid = int(float(run_id))
+    except (TypeError, ValueError):
+        rows, _ = refresh_review_queue(cid, include_decided)
+        return rows, "⚠️ Enter the **Run** number of a row in the table."
+    try:
+        saved = storage.record_review_decision(cid, rid, str(decision or "").lower(), note or "", reviewer="console")
+    except Exception as exc:
+        rows, _ = refresh_review_queue(cid, include_decided)
+        return rows, f"❌ {escape(str(exc))}"
+    extra = ""
+    uid = saved.get("audit_uid")
+    if uid:
+        # Approving a hold means the reviewer judged it a false alarm; rejecting confirms it.
+        verdict = "false_positive" if saved["decision"] == "approved" else "confirmed"
+        rule_ids = [str(v.get("rule_id") or v.get("id") or "POLICY") for v in saved["violations"]] or ["MATCH-EXCEPTION"]
+        try:
+            for rule_id in dict.fromkeys(rule_ids):
+                overlord_db.record_audit_feedback(uid, rule_id, verdict, note or "")
+            extra = " Reviewer label recorded for the governed improvement agent."
+        except Exception as exc:
+            extra = f" (Reviewer label not recorded: {escape(str(exc))})"
+    rows, _ = refresh_review_queue(cid, include_decided)
+    word = "approved for payment" if saved["decision"] == "approved" else "rejected, hold kept"
+    return rows, f"✅ Run {rid} {word}.{extra}"
+
+
+def _enter_audit_console() -> tuple[Any, Any]:
+    """Launch-Console CTA: hide the marketing homepage, reveal the audit dashboard."""
+    return gr.update(visible=False), gr.update(visible=True)
+
+
+SAMPLE_SCENARIO_BUTTONS: list[tuple[str, str]] = [
+    ("Try Scenario A · $100 setup-fee overcharge", "Scenario A"),
+    ("Try Scenario B · short-shipped GPUs", "Scenario B"),
+    ("Try Scenario C · clean match", "Scenario C"),
+]
+
+
+def _scenario_key_for(prefix: str) -> str:
+    return next((k for k in SCENARIOS if k.startswith(prefix)), DEFAULT_SCENARIO)
+
+
+def _enter_console_with_scenario(prefix: str) -> tuple[Any, Any, Any]:
+    """Homepage sample loader: open the console with one built-in scenario selected.
+
+    This is an explicit user choice (a click on a named sample), so it does not bring back the
+    silent demo-data substitution the blank default was introduced to remove.
+    """
+    return gr.update(visible=False), gr.update(visible=True), gr.update(value=_scenario_key_for(prefix))
+
+
+def _return_to_homepage() -> tuple[Any, Any]:
+    """Sidebar 'Home' control: hide the audit dashboard, reveal the marketing homepage."""
+    return gr.update(visible=True), gr.update(visible=False)
+
+
 with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=True) as demo:
     audit_context_state = gr.State({"executed": False})
     init_rows, _ = build_ledger_rows_and_total()
 
-    with gr.Row(elem_classes=["ov-shell"]):
+    with gr.Column(visible=True, elem_classes=["ov-landing"]) as landing_shell:
+        with gr.Row(elem_classes=["ov-theme-bar"]):
+            gr.HTML('<span class="ov-theme-bar-tag">DISPLAY THEME // EDITORIAL LIGHT OR OBSIDIAN DARK</span>')
+            theme_mode_landing = gr.Radio(
+                choices=["☀ Light", "☾ Dark", "◐ System"],
+                value="◐ System",
+                show_label=False,
+                container=False,
+                elem_classes=["ov-theme-switch"],
+                interactive=True,
+            )
+        gr.HTML(
+            """
+            <div class="ov-landing-wrap">
+              <div class="ov-landing-hero">
+                <div class="ov-landing-eyebrow"><span class="ov-dot"></span>THREE-WAY MATCH ENGINE</div>
+                <h1 class="ov-landing-title">Project Overlord<br><em>The Financial Defense Engine</em></h1>
+                <p class="ov-landing-sub">
+                  From spend visibility to provable financial action. Overlord reconciles Purchase Orders,
+                  Goods Receipts, and Vendor Invoices through a five-node audit pipeline, then backs every
+                  hold with a source citation, a deterministic calculation, and a hash-chained audit record.
+                </p>
+              </div>
+              <div class="ov-landing-sequence">
+                <div class="ov-landing-seq-card"><div class="ov-landing-seq-num">01</div><div class="ov-landing-seq-label">Detect</div><div class="ov-landing-seq-desc">Parse PO, receipt, and invoice evidence</div></div>
+                <div class="ov-landing-seq-card"><div class="ov-landing-seq-num">02</div><div class="ov-landing-seq-label">Prove</div><div class="ov-landing-seq-desc">Deterministic reconciliation, not an opinion</div></div>
+                <div class="ov-landing-seq-card"><div class="ov-landing-seq-num">03</div><div class="ov-landing-seq-label">Control</div><div class="ov-landing-seq-desc">Policy holds block payment before it moves</div></div>
+                <div class="ov-landing-seq-card"><div class="ov-landing-seq-num">04</div><div class="ov-landing-seq-label">Learn</div><div class="ov-landing-seq-desc">Reviewer feedback drafts governed policy updates</div></div>
+              </div>
+              <div class="ov-landing-features">
+                <div class="ov-landing-feature"><div class="ft-title">Bring your own documents</div><div class="ft-desc">Paste or upload a real Purchase Order and Vendor Invoice — no demo data is substituted for you.</div></div>
+                <div class="ov-landing-feature"><div class="ft-title">Zero-code policy hot-swap</div><div class="ft-desc">Add or edit rules through the UI and re-audit instantly, with no redeploy.</div></div>
+                <div class="ov-landing-feature"><div class="ft-title">Citation-backed Executive Brief</div><div class="ft-desc">One-click PDF, Markdown, or CSV boardroom export with sourced exceptions.</div></div>
+                <div class="ov-landing-feature"><div class="ft-title">Hash-chained compliance ledger</div><div class="ft-desc">Every audit and policy change is recorded in a SHA-256 hash-chained, append-only log.</div></div>
+              </div>
+            </div>
+            """
+        )
+        with gr.Row(elem_classes=["ov-landing-cta-row"]):
+            launch_console_btn = gr.Button("Launch Audit Console →", elem_classes=["ov-landing-launch-btn"])
+        gr.HTML('<div class="ov-landing-sample-label">No documents handy? Open the console with a built-in sample</div>')
+        with gr.Row(elem_classes=["ov-landing-samples"]):
+            sample_buttons = [
+                gr.Button(label, elem_classes=["ov-quick-btn"]) for label, _prefix in SAMPLE_SCENARIO_BUTTONS
+            ]
+        gr.HTML('<div class="ov-landing-footnote">Three-Way Invoice, Purchase Order &amp; Goods-Receipt Reconciliation</div>')
+
+    with gr.Row(elem_classes=["ov-shell"], visible=False) as dashboard_shell:
         with gr.Column(scale=1, min_width=304, elem_classes=["ov-sidebar"]):
-            gr.HTML('<div class="ov-sidebar-brand"><div class="title"><span class="ov-dot"></span>Overlord</div><div class="sub">FINANCIAL DEFENSE // PS-BA1</div></div>')
+            gr.HTML('<div class="ov-sidebar-brand"><div class="title"><span class="ov-dot"></span>Overlord</div><div class="sub">FINANCIAL DEFENSE ENGINE</div></div>')
+            back_home_btn = gr.Button("← Home", elem_classes=["ov-quick-btn"], size="sm")
             gr.HTML(
                 '<div class="ov-status-stack">'
                 '<div class="ov-status-line"><span class="ov-dot"></span>GYANSUTR RAG : ARMED</div>'
@@ -4508,7 +5007,7 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                     value="",
                     elem_classes=["ov-policy-status"],
                 )
-            scenario_selector = gr.Dropdown(label="Demo Scenario", choices=list(SCENARIOS.keys()), value=DEFAULT_SCENARIO, interactive=True)
+            scenario_selector = gr.Dropdown(label="Scenario (sample data, optional)", choices=list(SCENARIOS.keys()), value=BLANK_SCENARIO_KEY, interactive=True)
             llm_engine_selector = gr.Dropdown(
                 label="LLM Engine",
                 choices=[
@@ -4533,11 +5032,11 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                 )
                 hot_swap_btn = gr.Button("HOT-SWAP & RE-AUDIT", elem_classes=["ov-hotswap-btn"])
             audit_mode = gr.Dropdown(label="Audit Mode", choices=["3-Way Match", "2-Way Match", "4-Way Match (Tax Verification)"], value="3-Way Match", interactive=True)
-            apply_tax_toggle = gr.Checkbox(label="Apply 10% Tax Node", value=False, info="Live Donut-Challenge tax validation hook")
+            apply_tax_toggle = gr.Checkbox(label="Apply 10% Tax Node", value=False, info="4-Way Match tax verification node")
             with gr.Column(elem_classes=["ov-chaos-wrap"]):
                 chaos_mode = gr.Checkbox(label="Chaos Mode", value=False, info="Injects adversarial Gemini Vision GR failures")
             run_btn = gr.Button("Execute 3-Way Match", elem_classes=["ov-exec-btn"])
-            gr.HTML('<div class="ov-sidebar-footer">TRACK&nbsp;&nbsp;&nbsp;PS-BA1<br>PARSER&nbsp;&nbsp;GEMINI JSON+GST<br>VISION&nbsp;&nbsp;PIL + GEMINI 3.5<br>LEDGER&nbsp;&nbsp;SQLITE/PG + WATCHER</div>')
+            gr.HTML('<div class="ov-sidebar-footer">PARSER&nbsp;&nbsp;GEMINI JSON+GST<br>VISION&nbsp;&nbsp;PIL + GEMINI 3.5<br>LEDGER&nbsp;&nbsp;SQLITE/PG + WATCHER</div>')
 
         with gr.Column(scale=5, elem_classes=["ov-main"]):
             with gr.Row(elem_classes=["ov-theme-bar"]):
@@ -4558,14 +5057,14 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                 with gr.Column(scale=1, elem_classes=["overlord-panel-col"]):
                     with gr.Tabs():
                         with gr.Tab("XAI Diff View"):
-                            po_html = gr.HTML(value=render_po_html_from_text(SCENARIOS[DEFAULT_SCENARIO]["po_text"], highlight=False))
+                            po_html = gr.HTML(value=render_po_html_from_text(SCENARIOS[BLANK_SCENARIO_KEY]["po_text"], highlight=False))
                         with gr.Tab("Edit / Upload PDF"):
                             po_upload = gr.File(
                                 label="Upload PO (.pdf, .txt, or bill scan)",
                                 file_types=[".pdf", ".txt", ".png", ".jpg", ".jpeg", ".webp"],
                                 type="filepath",
                             )
-                            po_text_box = gr.Textbox(label="Purchase Order Text", value=SCENARIOS[DEFAULT_SCENARIO]["po_text"], lines=11, elem_classes=["ov-doc-editor"])
+                            po_text_box = gr.Textbox(label="Purchase Order Text", value=SCENARIOS[BLANK_SCENARIO_KEY]["po_text"], placeholder="Paste your Purchase Order text here, or use the Upload PDF tab above.", lines=11, elem_classes=["ov-doc-editor"])
 
                 with gr.Column(scale=1, elem_classes=["overlord-panel-col"]):
                     gr.HTML('<div class="ov-doc-header ov-doc-header--standalone"><span class="ov-doc-title">02 / GOODS RECEIPT</span><span class="ov-pill ov-pill--ok">GEMINI VISION</span></div>')
@@ -4575,14 +5074,14 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                 with gr.Column(scale=1, elem_classes=["overlord-panel-col"]):
                     with gr.Tabs():
                         with gr.Tab("XAI Diff View"):
-                            invoice_html = gr.HTML(value=render_invoice_html_from_text(SCENARIOS[DEFAULT_SCENARIO]["inv_text"], "3-Way Match", flagged=False))
+                            invoice_html = gr.HTML(value=render_invoice_html_from_text(SCENARIOS[BLANK_SCENARIO_KEY]["inv_text"], "3-Way Match", flagged=False))
                         with gr.Tab("Edit / Upload PDF"):
                             inv_upload = gr.File(
                                 label="Upload Invoice (.pdf, .txt, or bill scan)",
                                 file_types=[".pdf", ".txt", ".png", ".jpg", ".jpeg", ".webp"],
                                 type="filepath",
                             )
-                            inv_text_box = gr.Textbox(label="Vendor Invoice Text", value=SCENARIOS[DEFAULT_SCENARIO]["inv_text"], lines=11, elem_classes=["ov-doc-editor"])
+                            inv_text_box = gr.Textbox(label="Vendor Invoice Text", value=SCENARIOS[BLANK_SCENARIO_KEY]["inv_text"], placeholder="Paste your Vendor Invoice text here, or use the Upload PDF tab above.", lines=11, elem_classes=["ov-doc-editor"])
 
             # Bottom Workspace Tabs: Live Audit & XAI Copilot | Compliance Ledger & Export
             with gr.Tabs():
@@ -4614,17 +5113,19 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                                 proceed_pay_btn = gr.Button("Proceed to Payment", elem_classes=["ov-quick-btn"], scale=1)
                             dispatch_banner_html = gr.HTML(value='<div class="ov-dispatch-idle">API DISPATCH STANDBY // Ready to execute dispute</div>')
 
-                            # UPI Payment Gateway Checkout Panel (revealed on "Proceed to Payment")
+                            # UPI settlement preview (revealed on "Proceed to Payment").
+                            # Payee comes from OVERLORD_UPI_ID so no personal handle ships in source.
+                            _upi_payee = escape(upi_payee())
                             with gr.Column(visible=False, elem_classes=["overlord-panel-col"]) as upi_checkout_col:
                                 gr.HTML(
                                     '<div class="ov-doc-header ov-doc-header--standalone">'
-                                    '<span class="ov-doc-title">UPI PAYMENT GATEWAY // MOCK CHECKOUT</span>'
-                                    '<span class="ov-pill ov-pill--ok">9458175464@yesfam</span>'
+                                    '<span class="ov-doc-title">UPI PAYMENT GATEWAY // SIMULATED CHECKOUT</span>'
+                                    f'<span class="ov-pill ov-pill--ok">{_upi_payee}</span>'
                                     "</div>"
                                 )
-                                upi_status_html = gr.HTML(value='<div class="ov-dispatch-idle">Scan to Pay via UPI: 9458175464@yesfam (Placeholder Donation Mode)</div>')
-                                upi_qr_img = gr.Image(label="Scan to Pay via UPI: 9458175464@yesfam", height=180, interactive=False, visible=True)
-                                upi_fallback_txt = gr.Textbox(label="Fallback UPI Payment String", value=UPI_PAYMENT_STRING, interactive=False, visible=False, elem_classes=["ov-doc-editor"])
+                                upi_status_html = gr.HTML(value=f'<div class="ov-dispatch-idle">Scan to Pay via UPI: {_upi_payee} (simulated collect request — no funds move)</div>')
+                                upi_qr_img = gr.Image(label=f"Scan to Pay via UPI: {_upi_payee}", height=180, interactive=False, visible=True)
+                                upi_fallback_txt = gr.Textbox(label="Fallback UPI Payment String", value="", interactive=False, visible=False, elem_classes=["ov-doc-editor"])
                                 with gr.Row():
                                     sim_pay_btn = gr.Button("Simulate Payment Success", elem_classes=["ov-exec-btn"], scale=2)
                                     close_pay_btn = gr.Button("Close", elem_classes=["ov-quick-btn"], scale=1)
@@ -4735,6 +5236,30 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                     with gr.Row():
                         export_cert_btn = gr.Button("Export Audit Certificate (JSON)", elem_classes=["ov-quick-btn"], scale=1)
                         cert_file_out = gr.File(label="Download Audit Certificate", scale=2)
+
+                with gr.Tab("Review Queue"):
+                    gr.HTML(
+                        '<div class="ov-doc-header ov-doc-header--standalone">'
+                        '<span class="ov-doc-title">HELD INVOICES // HUMAN APPROVAL</span>'
+                        '<span class="ov-pill">NO PAYMENT RELEASED WITHOUT A DECISION</span></div>'
+                    )
+                    review_note_md = gr.Markdown(value=refresh_review_queue(None, False)[1])
+                    review_table = gr.Dataframe(
+                        headers=REVIEW_QUEUE_HEADERS,
+                        value=review_queue_rows(None, False),
+                        interactive=False,
+                        wrap=True,
+                    )
+                    with gr.Row():
+                        review_run_id = gr.Number(label="Run #", precision=0, scale=1)
+                        review_decision = gr.Radio(
+                            label="Decision", choices=["Approved", "Rejected"], value="Rejected", scale=2
+                        )
+                        review_comment = gr.Textbox(label="Reviewer note (optional)", scale=3)
+                    with gr.Row():
+                        review_submit_btn = gr.Button("Record Decision", elem_classes=["ov-exec-btn"], scale=2)
+                        review_refresh_btn = gr.Button("Refresh Queue", elem_classes=["ov-quick-btn"], scale=1)
+                        review_show_decided = gr.Checkbox(label="Show decided", value=False, scale=1)
 
                 with gr.Tab("Batch Leakage Audit (Client Mode)"):
                     batch_state = gr.State(None)
@@ -4951,26 +5476,77 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
             sc["inv_text"],
             render_po_html_from_text(sc["po_text"], highlight=False),
             render_invoice_html_from_text(sc["inv_text"], m, apply_tax=tax, flagged=False),
+            DEFAULT_GR_IMAGE_PATH,  # drop any XAI overlay left from the previous scenario
         )
 
     def _on_po_upload(file_path: str | None):
+        # A failed/empty extraction must stay blank, never silently become the demo PO.
         try:
-            text = extract_uploaded_document_text(file_path) or SCENARIOS[DEFAULT_SCENARIO]["po_text"]
+            text = extract_uploaded_document_text(file_path) or ""
         except Exception:
-            text = SCENARIOS[DEFAULT_SCENARIO]["po_text"]
+            text = ""
         return text, render_po_html_from_text(text, highlight=False)
 
     def _on_inv_upload(file_path: str | None, mode: str, tax: bool):
         try:
-            text = extract_uploaded_document_text(file_path) or SCENARIOS[DEFAULT_SCENARIO]["inv_text"]
+            text = extract_uploaded_document_text(file_path) or ""
         except Exception:
-            text = SCENARIOS[DEFAULT_SCENARIO]["inv_text"]
+            text = ""
         return text, render_invoice_html_from_text(text, mode, apply_tax=tax, flagged=False)
+
+    launch_console_btn.click(
+        fn=_enter_audit_console,
+        inputs=None,
+        outputs=[landing_shell, dashboard_shell],
+        queue=False,
+    )
+    review_refresh_btn.click(
+        fn=refresh_review_queue,
+        inputs=[client_selector, review_show_decided],
+        outputs=[review_table, review_note_md],
+        queue=False,
+    )
+    review_show_decided.change(
+        fn=refresh_review_queue,
+        inputs=[client_selector, review_show_decided],
+        outputs=[review_table, review_note_md],
+        queue=False,
+    )
+    review_submit_btn.click(
+        fn=submit_review_decision,
+        inputs=[client_selector, review_run_id, review_decision, review_comment, review_show_decided],
+        outputs=[review_table, review_note_md],
+        queue=False,
+    ).then(
+        fn=lambda cid, inc: refresh_review_queue(cid, inc)[0],
+        inputs=[client_selector, review_show_decided],
+        outputs=[review_table],
+        queue=False,
+    )
+    client_selector.change(
+        fn=refresh_review_queue,
+        inputs=[client_selector, review_show_decided],
+        outputs=[review_table, review_note_md],
+        queue=False,
+    )
+    for _btn, (_label, _prefix) in zip(sample_buttons, SAMPLE_SCENARIO_BUTTONS, strict=True):
+        _btn.click(
+            fn=lambda prefix=_prefix: _enter_console_with_scenario(prefix),
+            inputs=None,
+            outputs=[landing_shell, dashboard_shell, scenario_selector],
+            queue=False,
+        )
+    back_home_btn.click(
+        fn=_return_to_homepage,
+        inputs=None,
+        outputs=[landing_shell, dashboard_shell],
+        queue=False,
+    )
 
     scenario_selector.change(
         fn=_on_scenario_change,
         inputs=[scenario_selector, audit_mode, apply_tax_toggle],
-        outputs=[po_text_box, inv_text_box, po_html, invoice_html],
+        outputs=[po_text_box, inv_text_box, po_html, invoice_html, gr_image],
     )
     po_upload.change(fn=_on_po_upload, inputs=[po_upload], outputs=[po_text_box, po_html])
     inv_upload.change(fn=_on_inv_upload, inputs=[inv_upload, audit_mode, apply_tax_toggle], outputs=[inv_text_box, invoice_html])
@@ -5069,6 +5645,11 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         fn=render_storage_status_html,
         inputs=None,
         outputs=[storage_status_html],
+        queue=False,
+    ).then(
+        fn=refresh_review_queue,
+        inputs=[client_selector, review_show_decided],
+        outputs=[review_table, review_note_md],
         queue=False,
     )
     hot_swap_btn.click(
@@ -5188,7 +5769,7 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         }
         meta.setAttribute("content", scheme);
         syncDarkClass(scheme);
-        return [];
+        return [mode, mode];
     }"""
 
     _THEME_INIT_JS = """() => {
@@ -5224,15 +5805,23 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                 });
             }
         }
-        if (stored === "light") return ["☀ Light"];
-        if (stored === "dark") return ["☾ Dark"];
-        return ["◐ System"];
+        let label = "◐ System";
+        if (stored === "light") label = "☀ Light";
+        else if (stored === "dark") label = "☾ Dark";
+        return [label, label];
     }"""
 
     theme_mode.change(
         fn=None,
         inputs=[theme_mode],
-        outputs=None,
+        outputs=[theme_mode, theme_mode_landing],
+        js=_THEME_APPLY_JS,
+        queue=False,
+    )
+    theme_mode_landing.change(
+        fn=None,
+        inputs=[theme_mode_landing],
+        outputs=[theme_mode, theme_mode_landing],
         js=_THEME_APPLY_JS,
         queue=False,
     )
@@ -5253,7 +5842,7 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
     ).then(
         fn=None,
         inputs=None,
-        outputs=[theme_mode],
+        outputs=[theme_mode, theme_mode_landing],
         js=_THEME_INIT_JS,
         queue=False,
     )
@@ -5313,27 +5902,48 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
 
 
 # ==============================================================================
-# 11. DONUT CHALLENGE PREP (Pre-built Commented-Out LangGraph Nodes)
+# 11. EXTENSION HOOKS (Pre-built Commented-Out LangGraph Nodes)
 # ==============================================================================
 
 # def translate_dispute_email(state: OverlordState, language: str = "Spanish") -> dict[str, Any]:
-#     """Donut Challenge Node 1: Translate the drafted dispute email to Spanish."""
+#     """Extension hook 1: Translate the drafted dispute email to Spanish."""
 #     return {"dispute_email": state["dispute_email"].replace("Dispute -", "Disputa -")}
 
 # def calculate_tax(state: OverlordState) -> dict[str, Any]:
-#     """Donut Challenge Node 2: 4-Way Match 10% tax validation node (also live via sidebar toggle)."""
+#     """Extension hook 2: 4-Way Match 10% tax validation node (also live via sidebar toggle)."""
 #     inv = dict(state.get("invoice_data") or {})
 #     inv["tax_amount"] = round(float(inv.get("billed_total", 600.0)) * 0.10, 2)
 #     return {"invoice_data": inv}
 
 
+def _resolve_port() -> int:
+    """Read PORT / GRADIO_SERVER_PORT, ignoring empty or unbindable values (a host exporting
+    PORT=0 used to make Gradio print `Running on local URL: http://127.0.0.1:0` and then fail)."""
+    for key in ("PORT", "GRADIO_SERVER_PORT"):
+        raw = os.environ.get(key, "").strip()
+        if not raw:
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            continue
+        if 0 < value < 65536:
+            return value
+    return 7860
+
+
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", os.environ.get("GRADIO_SERVER_PORT", 7860)))
+    port = _resolve_port()
+    # 0.0.0.0 so the container image stays reachable; local runs can set
+    # GRADIO_SERVER_NAME=127.0.0.1 to avoid a Windows firewall prompt.
+    server_name = os.environ.get("GRADIO_SERVER_NAME", "0.0.0.0")
     demo.queue().launch(
+        auth=auth.authenticate if auth.auth_enabled() else None,
+        auth_message="Project Overlord — sign in to open the audit console.",
         theme=OVERLORD_THEME,
         css=OVERLORD_CSS,
         head=OVERLORD_HEAD,
-        server_name="0.0.0.0",
+        server_name=server_name,
         server_port=port,
         ssr_mode=False,
     )

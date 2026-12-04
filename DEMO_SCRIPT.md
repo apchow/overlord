@@ -1,31 +1,22 @@
-# Project Overlord (PS-BA1) — 3-Minute Broadway Pitch Script
+# Project Overlord — 3-Minute Live Demo
 
-### [0:00 – 0:30] The Hook
-> "Every year, enterprises lose millions of dollars to a quiet financial leak inside Accounts Payable: uncontracted invoice creep and short-shipped deliveries. Teams still manually cross-reference PDFs, delivery slips, and vendor bills across disconnected tools—causing inflated rates and phantom fees to slip through under Net-30 pressure.
->
-> Meet **Project Overlord**—our autonomous Financial Defense Engine built for Track **PS-BA1**."
+## 0:00–0:25 | Hook *(on the homepage)*
+“Finance does not need another dashboard that paints a risk score red. It needs proof that connects a source document to a safe decision and traceable action. Project Overlord moves from spend visibility to provable financial action.”
 
-### [0:30 – 1:15] The Setup *(Gesture across the 3 Columns)*
-> "Look at our Obsidian Mission Control dashboard. Instead of forcing an operator to hunt through tabs, Overlord brings all three financial pillars side by side:
-> - On the left, **01 / Purchase Order**: **PO #8842**, parsed by our refactored **Gyansutr RAG** engine, locking our authorized spend at **$500.00** with an explicit **Non-Billable Extras Clause**.
-> - In the center, **02 / Goods Receipt**: the physical delivery proof inspected by **Gemini Vision** (`gemini-1.5-flash`) with **99.4% confidence**.
-> - On the right, **03 / Vendor Invoice**: **INV-2024-001**, where the vendor is billing **$600.00**."
+## 0:25–0:55 | The product difference
+“Read the four steps on this page: detect, prove, control, learn. An insight-only tool raises an alert. Overlord connects the source line, policy rule, deterministic calculation, approved action, and audit receipt.” *(Click **Launch Audit Console →**.)* “The five LangGraph stages are PO Parser, Vision Agent, Invoice Parser, Auditor, and Supervisor. Gemini can assist with extraction; policy math stays deterministic.”
 
-### [1:15 – 2:00] The Climax *(Click "Execute 3-Way Match")*
-> "Watch what happens when I click **Execute 3-Way Match**.
-> *(Telemetry streams live across LangGraph nodes...)*
-> Our 4-node **LangGraph** state machine routes from the PO Parser to Gemini Vision, parses the Invoice line items, and runs the 3-Way reconciliation—and **there it is**.
->
-> Look at the visual XAI diffing: **$500.00** locks green on the PO, **$600.00** and the unauthorized **Setup Fee** pulse red on the Invoice, **TOTAL RECOVERED** flashes **$100.00**, and the Red Alert banner triggers: **DISCREPANCY DETECTED: $100.00 OVERCHARGE**."
+## 0:55–1:25 | Scenario A proof
+“The console opens blank. It never pre-fills sample data, and clicking Execute with an empty document is blocked. For the demo I pick **Scenario A** from the Scenario dropdown: $500 authorized, $600 billed because of a $100 setup fee. I click **Execute 3-Way Match**. Overlord flags the line, calculates the variance, drafts the dispute, and records the result. The $100 is the seeded scenario result, not a company-wide savings claim.”
 
-### [2:00 – 2:30] The Flex *(Use the XAI Chatbot)*
-> "Judges don't want black-box AI—they want auditability. Down here in our **Explainable AI Auditor**, I'll type: *'Why did you flag this?'*
-> *(Click Ask / Why did you flag this?)*
-> Listen to the exact grounded response: *'The Purchase Order authorized a flat fee of $500.00. The Vendor Invoice billed $600.00, citing an unauthorized Setup Fee. Therefore, an overcharge of $100.00 was detected.'* And if someone asks an off-topic question—or if we flip on **Chaos Mode** in the sidebar to simulate a tampered Goods Receipt—Overlord enforces strict guardrails and catches it live."
+## 1:25–2:10 | Donut 1: live custom policy
+“Now I switch to **Scenario C**, a clean $1,200 match. In **Quick Rule Builder (UI Form)** I add a rule: field `vendor_name`, operator `contains_any`, value `CloudScale Security`, severity Critical, action `BLOCK_PAYMENT`. I click **➕ Add Rule & Re-Run Audit**. No code edit or redeploy. The new deterministic rule forces a red payment-blocked exception even though the three-way match was clean.”
 
-### [2:30 – 3:00] The Kill Shot *(Click "Send Dispute to Vendor")*
-> "Detection alone isn't enough—we automate the defense. Below the findings, Overlord has already drafted the legally grounded dispute email. I click **Send Dispute to Vendor**—
-> *(Point to toast and green API dispatch banner)*
-> —`[SUCCESS] Dispute dispatched to vendor via API. Funds secured.`, sealed in our immutable JSONL audit ledger.
->
-> **We just saved the company $100 in 3 seconds. At scale, that's millions. We are Project Overlord.**"
+## 2:10–2:45 | Donut 2: cited executive brief
+“From this exact audit I open **CFO Boardroom**, choose PDF, and click **📄 Export Executive Brief**. It reports processed items, the invoice amount on hold, the top exception, and exact citations to the PO vendor line, policy rule, and telemetry. Markdown and CSV are available too.”
+
+## 2:45–3:00 | Close
+“Overlord makes AP exceptions visible, rules adaptable, and decisions traceable. Detect, explain, hold, review—and only then learn.”
+
+### Stage setup
+Keep the supplied `policies.json` defaults, and remove any rule you added in a rehearsal before going on stage (otherwise Scenario C will already be blocked). For a fully deterministic stage demo, run with `OVERLORD_LIVE_LLM=0`. Full Q&A, recovery steps, and the self-improvement explanation are in [PITCH_PREP.md](PITCH_PREP.md).

@@ -34,17 +34,31 @@ _IMAGE_MIME_TYPES: dict[str, str] = {
 _MONEY_TOKEN = r"(?:USD|INR|EUR|GBP|Rs\.?|₹|\$|€|£)\s*([0-9,]+(?:\.[0-9]{1,2})?)"
 
 _LINE_DOT_RE = re.compile(
-    rf"^\s*(?:\d{{1,3}}[\.\)]\s*)?(.+?)\s*\.{{2,}}\s*{_MONEY_TOKEN}\s*$",
+    rf"^\s*(?:\d{{1,3}}[\.\)]\s*)?(.+?)(?:\s*\.{{2,}}|\s+\.)\s*(?:{_MONEY_TOKEN}|([0-9][0-9,]*\.[0-9]{{1,2}}))\s*$",
     re.IGNORECASE,
 )
 _LINE_COLON_RE = re.compile(
-    rf"^\s*(?:\d{{1,3}}[\.\)]\s*)?(?!TOTAL|SUBTOTAL|GRAND|MAXIMUM|AUTHORIZED|NET\s+PAYABLE|AMOUNT\s+PAYABLE|TAXABLE|CGST|SGST|IGST|UTGST|GSTIN|INVOICE|PO\s|BUYER|VENDOR|SUPPLIER|SKU|DATE|TERMS)(.+?)\s*[:\-]\s*{_MONEY_TOKEN}\s*$",
+    rf"^\s*(?:\d{{1,3}}[\.\)]\s*)?(?!TOTAL|SUBTOTAL|GRAND|MAXIMUM|AUTHORIZED|NET\s+PAYABLE|AMOUNT\s+PAYABLE|TAXABLE|CGST|SGST|IGST|UTGST|GSTIN|INVOICE|PO\s|BUYER|VENDOR|SUPPLIER|SKU|DATE|TERMS)(.+?)\s*[:\-=]\s*{_MONEY_TOKEN}\s*$",
+    re.IGNORECASE,
+)
+
+# "12 pcs steel bracket SB-20 @ $18.50 = $222.00" (bullet / dash prefixed rows allowed)
+_QTY_AT_RATE_RE = re.compile(
+    rf"^\s*(?:[-*•]\s*|\d{{1,3}}[\.\)]\s+)?(\d+(?:\.\d+)?)\s*(?:pcs|nos|units?|hrs?|ea|x)?\s+(.+?)\s*@\s*(?:{_MONEY_TOKEN}|([0-9,]+(?:\.[0-9]{{1,2}})?))\s*(?:=|->|:)\s*(?:{_MONEY_TOKEN}|([0-9,]+(?:\.[0-9]{{1,2}})?))\s*$",
+    re.IGNORECASE,
+)
+
+# Single-space-collapsed table row: "<desc> <qty> <rate> <amount>"; only accepted when qty*rate ~= amount.
+_QTY_RATE_AMT_RE = re.compile(
+    r"^\s*(?:\d{1,3}(?:[\.\)]|\s)\s*)?([A-Za-z][^|]*?)\s+(\d+(?:\.\d+)?)\s+"
+    r"(?:(?:Rs\.?|INR|USD|₹|\$|€|£)\s*)?([0-9][0-9,]*\.[0-9]{1,2})\s+"
+    r"(?:(?:Rs\.?|INR|USD|₹|\$|€|£)\s*)?([0-9][0-9,]*\.[0-9]{1,2})\s*$",
     re.IGNORECASE,
 )
 
 # Multi-column table row: "<desc>  [HSN]  <qty>  <rate>  [tax%]  <amount>"
 _MULTI_COL_SPACE_RE = re.compile(
-    r"^\s*(?:\d{1,3}[\.\)]\s*)?"
+    r"^\s*(?:\d{1,3}(?:[\.\)]\s*|\s{2,}|\t+))?"
     r"([A-Za-z][A-Za-z0-9\s,&/\-()+]{2,}?)"
     r"(?:\s{2,}|\t+)"
     r"(?:(?:HSN|SAC)?\s*[:#]?\s*(\d{4,8})(?:\s{2,}|\t+))?"
@@ -57,6 +71,8 @@ _MULTI_COL_SPACE_RE = re.compile(
 )
 
 _SKIP_ROW_PREFIXES = (
+    "AMOUNT DUE",
+    "BALANCE DUE",
     "TOTAL",
     "SUBTOTAL",
     "SUB-TOTAL",
@@ -159,6 +175,26 @@ class ScannedDocumentOCRSchema(BaseModel):
 _STRUCTURED_CACHE: dict[str, dict[str, Any]] = {}
 
 
+def normalize_decimal_commas(text: str) -> str:
+    """Rewrite European-style amounts ("1.234,56", "€ 600,00") to "1234.56" / "600.00".
+
+    Without this, "600,00" is read as 60000 by the thousands-separator logic: a 100x error.
+    Only applied when the document uses decimal commas consistently, i.e. it contains
+    "nn,dd" amounts and no "nn.dd" ones, so ordinary US-formatted text is untouched.
+    """
+    if not text:
+        return text
+    has_decimal_comma = re.search(r"\d,\d{2}(?!\d)", text)
+    has_decimal_point = re.search(r"\d\.\d{2}(?!\d)", text)
+    if not has_decimal_comma or has_decimal_point:
+        return text
+    return re.sub(
+        r"(?<![\d,.])(\d{1,3}(?:\.\d{3})+|\d+),(\d{2})(?!\d)",
+        lambda m: m.group(1).replace(".", "") + "." + m.group(2),
+        text,
+    )
+
+
 def clear_parser_cache() -> None:
     """Clear the in-memory structured extraction cache."""
     _STRUCTURED_CACHE.clear()
@@ -179,8 +215,33 @@ def _to_num(raw: Any, default: float = 0.0) -> float:
         return default
 
 
-def detect_currency(text: str, explicit: str | None = None) -> str:
-    if explicit and str(explicit).strip().upper() in {"USD", "INR", "EUR", "GBP"}:
+SUPPORTED_CURRENCIES = ("USD", "INR", "EUR", "GBP")
+
+_CURRENCY_SYMBOLS = {"USD": "$", "INR": "₹", "EUR": "€", "GBP": "£"}
+
+
+def normalize_currency(code: Any, default: str = "USD") -> str:
+    """Return a supported ISO currency code, falling back to `default` then USD."""
+    clean = str(code or "").strip().upper()
+    if clean in SUPPORTED_CURRENCIES:
+        return clean
+    fallback = str(default or "USD").strip().upper()
+    return fallback if fallback in SUPPORTED_CURRENCIES else "USD"
+
+
+def currency_symbol(code: Any, default: str = "USD") -> str:
+    """Display prefix for a currency: a glyph for the majors, the ISO code otherwise."""
+    clean = str(code or "").strip().upper()
+    if clean in _CURRENCY_SYMBOLS:
+        return _CURRENCY_SYMBOLS[clean]
+    if clean:
+        return f"{clean} "
+    return _CURRENCY_SYMBOLS[normalize_currency(default)]
+
+
+def detect_currency(text: str, explicit: str | None = None, default: str = "USD") -> str:
+    """Detect the document currency, falling back to the workspace currency `default`."""
+    if explicit and str(explicit).strip().upper() in SUPPORTED_CURRENCIES:
         cand = str(explicit).strip().upper()
         # Keep INR/USD accurate when text strongly signals currency
         if cand != "USD" or "$" in (text or ""):
@@ -193,7 +254,7 @@ def detect_currency(text: str, explicit: str | None = None) -> str:
         return "EUR"
     if "£" in src or re.search(r"\bGBP\b", src, re.IGNORECASE):
         return "GBP"
-    return "USD"
+    return normalize_currency(default)
 
 
 def extract_gstin_pair(text: str) -> tuple[str, str]:
@@ -305,6 +366,32 @@ def _clean_desc_and_hsn(raw_desc: str) -> tuple[str, str, float]:
     return desc, hsn, qty
 
 
+def _is_summary_or_header_row(upper_line: str) -> bool:
+    """True for totals, tax summaries and table headers that are not line items.
+
+    A numbered row ("01.", "2)") is always treated as a line item, so a genuine
+    item whose description happens to contain a word such as "TOTAL" or "ITEM"
+    (e.g. "01. Total Care Support Plan") is still parsed. Un-numbered rows keep
+    the broad summary/header detection.
+    """
+    stripped = upper_line.strip()
+    if re.match(r"^\d{1,3}[\.\)]\s+\S", stripped):
+        return False
+    soft = {"DESCRIPTION", "ITEM ", "SR NO", "SL NO"}
+    for tok in _SKIP_ROW_PREFIXES:
+        if tok not in stripped:
+            continue
+        if tok in soft:
+            # "Item A ..... 400.00" is a line item; a header row has column titles and no amount.
+            is_header = bool(re.search(r"\b(QTY|QUANTITY|RATE|AMOUNT|PRICE|HSN|SAC|UNIT)\b", stripped)) or not re.search(
+                r"\d+\.\d{1,2}\b", stripped
+            )
+            if not is_header:
+                continue
+        return True
+    return stripped.startswith("SUB TOTAL")
+
+
 def extract_line_items_regex(text: str) -> list[dict[str, Any]]:
     """Parse dot-leader, colon-delimited, pipe-delimited, and multi-column tables."""
     items: list[dict[str, Any]] = []
@@ -313,7 +400,7 @@ def extract_line_items_regex(text: str) -> list[dict[str, Any]]:
         if not line or len(line) < 4:
             continue
         upper = line.upper()
-        if any(tok in upper for tok in _SKIP_ROW_PREFIXES):
+        if _is_summary_or_header_row(upper):
             continue
 
         # 1. Pipe-delimited table row: "01 | Cloud Server | 998314 | 2 | 5000.00 | 18% | 10000.00"
@@ -392,11 +479,48 @@ def extract_line_items_regex(text: str) -> list[dict[str, Any]]:
                 })
                 continue
 
+        # 2b. "<qty> <desc> @ <rate> = <amount>"
+        qa = _QTY_AT_RATE_RE.match(line)
+        if qa:
+            g = qa.groups()
+            qty = _to_num(g[0], 1.0)
+            raw_desc = g[1]
+            rate = _to_num(g[2] or g[3], 0.0)
+            amt = _to_num(g[4] or g[5], 0.0)
+            desc, hsn, _ = _clean_desc_and_hsn(raw_desc)
+            if desc and amt > 0 and qty > 0:
+                items.append({
+                    "description": desc,
+                    "hsn_sac": hsn,
+                    "qty": int(qty) if float(qty).is_integer() else round(qty, 2),
+                    "unit_price": round(rate, 2),
+                    "tax_rate": 0.0,
+                    "amount": round(amt, 2),
+                })
+                continue
+
+        # 2c. Whitespace-collapsed "<desc> <qty> <rate> <amount>" rows, trusted only if the math agrees
+        qr = _QTY_RATE_AMT_RE.match(line)
+        if qr:
+            raw_desc, qty_s, rate_s, amt_s = qr.groups()
+            qty, rate, amt = _to_num(qty_s, 1.0), _to_num(rate_s, 0.0), _to_num(amt_s, 0.0)
+            desc, hsn, _ = _clean_desc_and_hsn(raw_desc)
+            if desc and qty > 0 and amt > 0 and abs(qty * rate - amt) <= max(0.05, 0.005 * amt):
+                items.append({
+                    "description": desc,
+                    "hsn_sac": hsn,
+                    "qty": int(qty) if float(qty).is_integer() else round(qty, 2),
+                    "unit_price": round(rate, 2),
+                    "tax_rate": 0.0,
+                    "amount": round(amt, 2),
+                })
+                continue
+
         # 3. Dot-leader or colon-delimited line (handles $, ₹, Rs., INR, EUR, GBP)
         m = _LINE_DOT_RE.match(line) or _LINE_COLON_RE.match(line)
         if m:
             raw_desc = m.group(1)
-            amt = float(m.group(2).replace(",", ""))
+            amt = float((m.group(2) or m.group(3) or "0").replace(",", ""))
             desc, hsn, qty = _clean_desc_and_hsn(raw_desc)
             if desc:
                 q_val = int(qty) if float(qty).is_integer() else round(qty, 2)
@@ -411,19 +535,51 @@ def extract_line_items_regex(text: str) -> list[dict[str, Any]]:
     return items
 
 
-def parse_po_regex(po_text: str, default_text: str = "") -> dict[str, Any]:
+def _empty_po_structure() -> dict[str, Any]:
+    """Neutral, honestly-empty PO used when no document text was supplied at all.
+
+    Never substitutes placeholder company/amount data for a blank document — that
+    would silently present demo content as if it were the user's own evidence.
+    """
+    return {
+        "po_number": "",
+        "vendor": "",
+        "vendor_gstin": "",
+        "gstin": "",
+        "buyer_gstin": "",
+        "issue_date": "",
+        "currency": "USD",
+        "hsn_codes": [],
+        "line_items": [],
+        "subtotal": 0.0,
+        "tax_split": {"cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total_tax": 0.0},
+        "authorized_amount": 0.0,
+        "parser_mode": "No Document Provided",
+        "math_check": {"consistent": True, "note": "No document text supplied"},
+    }
+
+
+def parse_po_regex(po_text: str, default_text: str = "", default_currency: str = "USD") -> dict[str, Any]:
     """Deterministic regex + GST parser for Purchase Orders."""
-    text = (po_text or "").strip() or default_text
+    text = normalize_decimal_commas((po_text or "").strip() or default_text)
+    if not text:
+        return _empty_po_structure()
     po_m = re.search(r"(PO\s*#[A-Za-z0-9\-]+|PO-[A-Za-z0-9\-]+)", text, re.IGNORECASE)
     if not po_m:
         po_m = re.search(r"PURCHASE\s+ORDER\s*(?:NO\.?|NUMBER|#)?\s*[:#]\s*([A-Za-z0-9\-]+)", text, re.IGNORECASE)
-    po_id = po_m.group(1).upper() if po_m else "PO #8842"
+    if not po_m:
+        po_m = re.search(
+            r"\bP\.?O\.?\s*(?:NO\.?|NUMBER|NUM|#)\s*[:#.\-]*\s*([A-Za-z0-9][A-Za-z0-9\-/]*\d[A-Za-z0-9\-/]*)",
+            text,
+            re.IGNORECASE,
+        )
+    po_id = po_m.group(1).upper() if po_m else "PO-UNSPECIFIED"
 
-    vendor_m = re.search(r"(?:VENDOR|SUPPLIER)\s*:\s*([^\n(|]+)", text, re.IGNORECASE)
-    vendor = vendor_m.group(1).strip() if vendor_m else "Apex Cognitive Systems LLC"
+    vendor_m = re.search(r"(?:VENDOR|SUPPLIER)\s*(?::|->|=>|-)\s*([^\n(|]+?)(?:\s{2,}|\s*\||\s*\(|$)", text, re.IGNORECASE | re.MULTILINE)
+    vendor = vendor_m.group(1).strip() if vendor_m else "(Vendor Not Specified)"
 
     vendor_gstin, buyer_gstin = extract_gstin_pair(text)
-    currency = detect_currency(text)
+    currency = detect_currency(text, default=default_currency)
     tax_split = extract_tax_split(text)
     issue_date, _ = extract_dates(text)
     items = extract_line_items_regex(text)
@@ -440,7 +596,7 @@ def parse_po_regex(po_text: str, default_text: str = "") -> dict[str, Any]:
         authorized_amount = round(subtotal_items + float(tax_split.get("total_tax", 0.0)), 2)
     else:
         all_money = re.findall(r"(?:Rs\.?|INR|USD|₹|\$|€|£)\s*([0-9,]+(?:\.[0-9]{1,2})?)", text, re.IGNORECASE)
-        authorized_amount = round(_to_num(all_money[-1]), 2) if all_money else 500.00
+        authorized_amount = round(_to_num(all_money[-1]), 2) if all_money else 0.00
 
     subtotal = round(sum(float(i["amount"]) for i in items), 2) if items else authorized_amount
     hsn_codes = list(
@@ -467,9 +623,40 @@ def parse_po_regex(po_text: str, default_text: str = "") -> dict[str, Any]:
     }
 
 
-def parse_invoice_regex(inv_text: str, apply_tax: bool = False, default_text: str = "") -> dict[str, Any]:
+def _empty_invoice_structure() -> dict[str, Any]:
+    """Neutral, honestly-empty invoice used when no document text was supplied at all."""
+    return {
+        "invoice_number": "",
+        "po_ref": "",
+        "vendor": "",
+        "vendor_gstin": "",
+        "gstin": "",
+        "buyer_gstin": "",
+        "invoice_date": "",
+        "due_date": "",
+        "currency": "USD",
+        "hsn_codes": [],
+        "line_items": [],
+        "subtotal": 0.0,
+        "tax_rate": 0.0,
+        "tax_amount": 0.0,
+        "tax_split": {"cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total_tax": 0.0},
+        "billed_total": 0.0,
+        "parser_mode": "No Document Provided",
+        "math_check": {"consistent": True, "note": "No document text supplied"},
+    }
+
+
+def parse_invoice_regex(
+    inv_text: str,
+    apply_tax: bool = False,
+    default_text: str = "",
+    default_currency: str = "USD",
+) -> dict[str, Any]:
     """Deterministic regex + GST parser for Vendor Invoices."""
-    text = (inv_text or "").strip() or default_text
+    text = normalize_decimal_commas((inv_text or "").strip() or default_text)
+    if not text:
+        return _empty_invoice_structure()
     inv_m = re.search(r"\b(INV-[A-Za-z0-9\-]+)\b", text, re.IGNORECASE)
     if not inv_m:
         inv_m = re.search(
@@ -477,7 +664,13 @@ def parse_invoice_regex(inv_text: str, apply_tax: bool = False, default_text: st
             text,
             re.IGNORECASE,
         )
-    invoice_id = inv_m.group(1).upper() if inv_m else "INV-2024-001"
+    if not inv_m:
+        inv_m = re.search(
+            r"\bINVOICE\s*(?:NO\.?|NUMBER|NUM|#)?\s*[:#.\-]?\s*([A-Za-z0-9][A-Za-z0-9\-/]*\d[A-Za-z0-9\-/]*)",
+            text,
+            re.IGNORECASE,
+        )
+    invoice_id = inv_m.group(1).upper() if inv_m else "INV-UNSPECIFIED"
 
     po_ref_m = re.search(
         r"(?:PO\s*REF(?:ERENCE)?|AGAINST\s+PO|ORDER\s+NO\.?)\s*[:#]?\s*(PO\s*#?[A-Za-z0-9\-]+)",
@@ -488,18 +681,29 @@ def parse_invoice_regex(inv_text: str, apply_tax: bool = False, default_text: st
 
     vendor_m = re.search(r"(?:VENDOR|SUPPLIER|SELLER|FROM)\s*:\s*([^\n(|]+)", text, re.IGNORECASE)
     vendor = vendor_m.group(1).strip() if vendor_m else ""
+    if not vendor:
+        # Typical GST invoice header: "<Seller name>   GSTIN: 29AAA..."
+        head_m = re.search(r"^\s*([A-Za-z][A-Za-z0-9 .,&'\-]{2,60}?)\s{2,}\|?\s*GSTIN\b", text, re.IGNORECASE | re.MULTILINE)
+        if head_m:
+            vendor = head_m.group(1).strip()
 
     vendor_gstin, buyer_gstin = extract_gstin_pair(text)
-    currency = detect_currency(text)
+    currency = detect_currency(text, default=default_currency)
     tax_split = extract_tax_split(text)
     inv_date, due_date = extract_dates(text)
     items = extract_line_items_regex(text)
 
     total_m = re.search(
-        r"(?:GRAND\s+TOTAL|INVOICE\s+TOTAL|TOTAL\s+AMOUNT\s+DUE|TOTAL\s+DUE|NET\s+PAYABLE|AMOUNT\s+PAYABLE)\s*[:\-]?\s*(?:Rs\.?|INR|USD|EUR|GBP|₹|\$|€|£)?\s*([0-9,]+(?:\.[0-9]{1,2})?)",
+        r"(?:GRAND\s+TOTAL|INVOICE\s+TOTAL|TOTAL\s+INVOICE\s+VALUE|TOTAL\s+AMOUNT\s+DUE|TOTAL\s+DUE|TOTAL\s+PAYABLE|AMOUNT\s+DUE|BALANCE\s+DUE|NET\s+PAYABLE|AMOUNT\s+PAYABLE)\s*[:\-]?\s*(?:Rs\.?|INR|USD|EUR|GBP|₹|\$|€|£)?\s*([0-9,]+(?:\.[0-9]{1,2})?)",
         text,
         re.IGNORECASE,
     )
+    if not total_m:
+        total_m = re.search(
+            r"^\s*TOTAL\s*[:\-]?\s*(?:Rs\.?|INR|USD|EUR|GBP|₹|\$|€|£)?\s*([0-9,]+(?:\.[0-9]{1,2})?)\s*(?:USD|INR|EUR|GBP)?\s*$",
+            text,
+            re.IGNORECASE | re.MULTILINE,
+        )
     extracted_gst_tax = float(tax_split.get("total_tax", 0.0))
 
     if items:
@@ -513,7 +717,7 @@ def parse_invoice_regex(inv_text: str, apply_tax: bool = False, default_text: st
         subtotal = round(max(billed_total - extracted_gst_tax, 0.0), 2)
     else:
         all_money = re.findall(r"(?:Rs\.?|INR|USD|₹|\$|€|£)\s*([0-9,]+(?:\.[0-9]{1,2})?)", text, re.IGNORECASE)
-        billed_total = round(_to_num(all_money[-1]), 2) if all_money else 600.00
+        billed_total = round(_to_num(all_money[-1]), 2) if all_money else 0.00
         subtotal = round(max(billed_total - extracted_gst_tax, 0.0), 2)
 
     # Preserve explicit GST tax split from bill; keep +10% toggle for tax-exclusive scenarios
@@ -706,9 +910,14 @@ def extract_po_structured(
     media_bytes: bytes | None = None,
     mime_type: str | None = None,
     genai_client: Any = None,
+    default_currency: str = "USD",
 ) -> dict[str, Any]:
     """Extract PO structure using Gemini Structured JSON with deterministic regex safety net."""
-    regex_po = parse_po_regex(po_text, default_text=default_text)
+    workspace_ccy = normalize_currency(default_currency)
+    regex_po = parse_po_regex(po_text, default_text=default_text, default_currency=workspace_ccy)
+    if not (po_text or "").strip() and not (default_text or "").strip():
+        # Nothing was supplied at all; never let the LLM invent a document from thin air.
+        return regex_po
     should_llm = use_llm if use_llm is not None else (
         llm_backend not in {"Offline Deterministic"}
         and not str(llm_backend).startswith("Local Only")
@@ -720,7 +929,7 @@ def extract_po_structured(
     src = (po_text or "").strip() or default_text
     cache_key = ""
     if media_bytes is None and genai_client is None:
-        cache_key = "po:" + hashlib.sha256(src.encode("utf-8", errors="ignore")).hexdigest()
+        cache_key = f"po:{workspace_ccy}:" + hashlib.sha256(src.encode("utf-8", errors="ignore")).hexdigest()
         if cache_key in _STRUCTURED_CACHE:
             return dict(_STRUCTURED_CACHE[cache_key])
 
@@ -766,7 +975,7 @@ def extract_po_structured(
         "gstin": vendor_gstin,
         "buyer_gstin": buyer_gstin,
         "issue_date": str(llm_data.get("issue_date") or "").strip() or regex_po["issue_date"],
-        "currency": detect_currency(src, explicit=llm_data.get("currency")),
+        "currency": detect_currency(src, explicit=llm_data.get("currency"), default=workspace_ccy),
         "hsn_codes": hsn_codes,
         "line_items": items,
         "subtotal": computed_sub,
@@ -796,9 +1005,16 @@ def extract_invoice_structured(
     media_bytes: bytes | None = None,
     mime_type: str | None = None,
     genai_client: Any = None,
+    default_currency: str = "USD",
 ) -> dict[str, Any]:
     """Extract messy Invoice/GST data via Gemini Structured JSON with deterministic math verification."""
-    regex_inv = parse_invoice_regex(inv_text, apply_tax=apply_tax, default_text=default_text)
+    workspace_ccy = normalize_currency(default_currency)
+    regex_inv = parse_invoice_regex(
+        inv_text, apply_tax=apply_tax, default_text=default_text, default_currency=workspace_ccy
+    )
+    if not (inv_text or "").strip() and not (default_text or "").strip():
+        # Nothing was supplied at all; never let the LLM invent a document from thin air.
+        return regex_inv
     should_llm = use_llm if use_llm is not None else (
         llm_backend not in {"Offline Deterministic"}
         and not str(llm_backend).startswith("Local Only")
@@ -810,7 +1026,7 @@ def extract_invoice_structured(
     src = (inv_text or "").strip() or default_text
     cache_key = ""
     if media_bytes is None and genai_client is None:
-        cache_key = f"inv:{int(bool(apply_tax))}:" + hashlib.sha256(src.encode("utf-8", errors="ignore")).hexdigest()
+        cache_key = f"inv:{int(bool(apply_tax))}:{workspace_ccy}:" + hashlib.sha256(src.encode("utf-8", errors="ignore")).hexdigest()
         if cache_key in _STRUCTURED_CACHE:
             return dict(_STRUCTURED_CACHE[cache_key])
 
@@ -882,7 +1098,7 @@ def extract_invoice_structured(
         "buyer_gstin": buyer_gstin,
         "invoice_date": str(llm_data.get("invoice_date") or "").strip() or regex_inv["invoice_date"],
         "due_date": str(llm_data.get("due_date") or "").strip() or regex_inv["due_date"],
-        "currency": detect_currency(src, explicit=llm_data.get("currency")),
+        "currency": detect_currency(src, explicit=llm_data.get("currency"), default=workspace_ccy),
         "hsn_codes": hsn_codes,
         "line_items": items,
         "subtotal": computed_sub,
@@ -947,7 +1163,7 @@ def extract_scanned_document_text(
     doc_type = str(ocr.get("doc_type") or "invoice").lower()
     header = f"PURCHASE ORDER NO.: {ocr.get('document_number') or 'PO-SCANNED'}" if doc_type == "po" else f"INVOICE NO.: {ocr.get('document_number') or 'INV-SCANNED'}"
     curr = detect_currency("", explicit=ocr.get("currency"))
-    sym = "₹" if curr == "INR" else "$"
+    sym = currency_symbol(curr)
     lines = [header]
     if ocr.get("po_ref"):
         lines.append(f"PO REF: {ocr['po_ref']}")

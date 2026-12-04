@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import storage
+import structured_parser
 from executive_brief import (
     build_batch_brief_data,
     export_batch_executive_brief,
@@ -205,6 +206,7 @@ def _top_violation_summary(
     violations: list[dict[str, Any]],
     discrepancy: dict[str, Any],
     chaos_hit: bool,
+    currency: str = "USD",
 ) -> str:
     if violations:
         v = violations[0]
@@ -217,7 +219,8 @@ def _top_violation_summary(
     if discrepancy.get("detected"):
         label = str(discrepancy.get("primary_extra_label") or "Overcharge")
         var = float(discrepancy.get("variance", 0.0) or 0.0)
-        return f"{label} (+${var:,.2f})" if var > 0 else label
+        sym = structured_parser.currency_symbol(currency)
+        return f"{label} (+{sym}{var:,.2f})" if var > 0 else label
     return "Cleared"
 
 
@@ -369,7 +372,7 @@ def run_batch_audit(
     summary_rows: list[dict[str, Any]] = []
     pair_contexts: list[dict[str, Any]] = []
     table_rows: list[list[Any]] = []
-    curr = str(client_profile.get("currency") or "USD")
+    curr = str(client_profile.get("currency") or "USD").strip().upper() or "USD"
     total_line_items = 0
 
     prev_backend = app._RUNTIME_STATE.get("llm_backend", "Auto (Gemini → Local Ollama)")
@@ -402,6 +405,7 @@ def run_batch_audit(
                     "policy_violations": [],
                     "audit_id": None,
                     "client_id": cid,
+                    "currency": curr,
                     "db_path": str(db_path) if db_path is not None else "",
                     "persist_to_global_ledger": db_path is None and cid == storage.DEFAULT_CLIENT_ID,
                     "step_logs": [],
@@ -428,7 +432,9 @@ def run_batch_audit(
                 variance = float(disc.get("variance", round(max(inv_amt - po_amt, 0.0), 2)) or 0.0)
                 recovered = float(disc.get("recovered", 0.0) or 0.0)
                 status = "FLAGGED" if disc.get("detected") else "CLEARED"
-                top_viol = _top_violation_summary(p_violations, disc, bool(gr_data.get("chaos_triggered")))
+                top_viol = _top_violation_summary(
+                    p_violations, disc, bool(gr_data.get("chaos_triggered")), currency=curr
+                )
                 pair_items = len(po_data.get("line_items") or []) + len(inv_data.get("line_items") or [])
                 total_line_items += pair_items
 
@@ -489,7 +495,7 @@ def run_batch_audit(
                     "telemetry_logs": list(final_state.get("logs") or []),
                 })
 
-            prefix = "$" if curr == "USD" else f"{curr} "
+            prefix = app._currency_sym(curr)
             table_rows.append([
                 row["po_id"],
                 row["invoice_id"],

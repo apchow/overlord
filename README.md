@@ -1,4 +1,4 @@
-# Project Overlord // The Financial Defense Engine (PS-BA1)
+# Project Overlord // The Financial Defense Engine
 
 **Autonomous Three-Way Invoice, Purchase Order & Goods-Receipt Reconciliation Platform**
 
@@ -6,7 +6,7 @@ Project Overlord eliminates Accounts Payable (AP) budget leakage by autonomously
 
 ---
 
-## 1. Problem Statement (`PS-BA1`)
+## 1. Problem Statement
 
 Enterprises lose millions annually to **"The Fragmented Match"**:
 - AP teams manually reconcile three disconnected records across PDFs, emails, warehouse dock photos, and ERP ledgers.
@@ -14,6 +14,8 @@ Enterprises lose millions annually to **"The Fragmented Match"**:
 - Existing tools operate as black boxes with no line-item visual explainability, no adversarial resilience, and no automated dispute or settlement closure.
 
 **Project Overlord** replaces manual review with a zero-touch, auditable 5-agent reconciliation loop that executes in seconds.
+
+The app opens on a marketing homepage (**Launch Audit Console →**) and, once inside, starts from a genuinely blank state — no demo data is substituted for you, and leaving the PO or Invoice empty blocks **Execute** with a clear prompt instead of quietly running a sample scenario.
 
 ---
 
@@ -52,7 +54,10 @@ flowchart LR
 
 | Feature | Where in UI | What It Does |
 | :--- | :--- | :--- |
-| **Multi-Scenario Matrix** | Left Sidebar (`Demo Scenario`) | One-click presets: **Scenario A** (`$100` Unauthorized Setup Fee), **Scenario B** (`$2,000` Short-Delivery GPU Fraud), and **Scenario C** (`$0.00` Clean 3-Way Match). |
+| **Marketing Homepage** | First landing view | A product-story page (`Detect → Prove → Control → Learn`) with the theme switcher and a **Launch Audit Console** button; the dashboard itself stays hidden until you click through, and a sidebar **← Home** control returns to it. |
+| **Bring-Your-Own-Documents (Functional Mode)** | Left Sidebar (`Scenario`) | The app opens on **"Start Blank — Use Your Own Documents"** — a genuinely empty PO/Invoice/GR state. Nothing is silently substituted: leaving a box empty and clicking **Execute** shows an `INPUT REQUIRED` prompt naming exactly what's missing, instead of secretly running demo data. |
+| **Light / Dark / System Theme** | Top-right theme bar (both the homepage and the dashboard) | Three-way `☀ Light / ☾ Dark / ◐ System` switch backed by `localStorage` + `prefers-color-scheme`, so the choice persists across reloads and stays in sync between the homepage and the console. |
+| **Multi-Scenario Matrix** | Left Sidebar (`Scenario`) | One-click presets you can select instead of the blank default: **Scenario A** (`$100` Unauthorized Setup Fee), **Scenario B** (`$2,000` Short-Delivery GPU Fraud), and **Scenario C** (`$0.00` Clean 3-Way Match). |
 | **Audit Modes & Tax Hook** | Left Sidebar (`Audit Mode` / `Apply 10% Tax Node`) | Switch between `3-Way Match`, `2-Way Match`, and `4-Way Match (Tax Verification)` (`TAX-DOC-2024-8842`), plus a live 10% Tax Node checkbox. |
 | **Chaos Mode** | Left Sidebar (`Chaos Mode`) | Injects live adversarial Vision failures (`38.4%` confidence alert) mid-demo to prove the Vision pipeline isn't hardcoded. |
 | **Live PDF / Text Ingestion** | Cols 1 & 3 (`Edit / Upload PDF` tabs) | Upload custom `.pdf` or `.txt` Purchase Orders and Invoices (parsed via `pymupdf`) or edit amounts live and watch XAI diffing recompute. |
@@ -60,14 +65,19 @@ flowchart LR
 | **Vision XAI Bounding Box** | Col 2 (`02 / GOODS RECEIPT`) | Dynamically draws a red bounding box over empty manifest bays when units are missing (Scenario B). |
 | **Explainable AI Chatbot** | Bottom Left (`Chat with the Auditor`) | Context-injected `gr.Chatbot` powered by Gemini 3.5 Flash with grounded offline fallback, domain guardrails (politely rejects off-topic questions like *"What is the capital of France?"*), and 4 quick-ask buttons: **Why did you flag this?**, **Summarize Invoice**, **Draft Payment Approval**, and **What if the invoice was $450?**. |
 | **Send Dispute Kill Shot** | Bottom Right (`Send Dispute to Vendor`) | Dispatches the dispute email, displays `[SUCCESS] Dispute dispatched to vendor via API. Funds secured.`, logs to JSONL, and pops up an annualized scale ROI toast (`$120,000 saved this year` at 5,000 invoices/month). |
-| **UPI Checkout Gateway** | Bottom Right (`Proceed to Payment`) | Generates a live local QR code via `qrcode` for `upi://pay?pa=9458175464@yesfam&pn=ProjectOverlord&am=500.00&cu=INR` (with raw URI fallback textbox) and a **Simulate Payment Success** button that logs `PAID ($500.00)` to the ledger. |
+| **UPI Settlement Preview** | Bottom Right (`Proceed to Payment`) | Generates a local QR code via `qrcode` for a UPI collect URI built from `OVERLORD_UPI_ID` (default `demo@overlord`; the raw URI is shown as a fallback textbox) plus a **Simulate Payment Success** button that logs `PAID ($500.00)` to the ledger. No funds move. |
 | **Zero-Code Policy Hot-Swap** | Live Audit & Copilot (`⚡ Policy Hot-Swap`) | Add/edit JSON or YAML rules (or upload config files) via UI or MCP without code edits; forces a red **POLICY EXCEPTION — PAYMENT BLOCKED** hold even on clean matches. |
 | **Executive Boardroom Brief** | Tab 3 (`CFO Boardroom`) | One-click citation-backed **PDF, Markdown, or CSV** export ranking Top 3 urgent exceptions with exact source lines, policy rules, telemetry logs, and Supervisor/Vision math gates. |
 | **Governed Improvement Agent** | Tab 3 (`CFO Boardroom` -> Section 05) | Captures human reviewer verdicts (`confirmed`, `false_positive`, `needs_review`) in SQL and drafts policy severity updates only after repeated independent evidence (human approval required). |
 | **Multi-Tier LLM Routing** | Left Sidebar (`LLM Engine`) | Supports `Auto (Gemini -> Local Ollama)`, `Local Only (Ollama: Qwen 5B / OLMoE)` (text-only), and `Offline Deterministic` with sub-second unreachable fast-fail. |
 | **Compliance Ledger & Export** | Tab 2 (`Compliance Ledger & Export`) + Sidebar | Backed by SQLAlchemy (SQLite / PostgreSQL `DATABASE_URL`) + SHA-256 hash-chained compliance events + append-only `workspace/receipts/overlord_audit.jsonl`, plus JSON Audit Certificates. |
 | **MCP Server (`mcp_server.py`)** | `python mcp_server.py` (stdio) | Exposes 11 governed FastMCP tools sharing the live SQL database and deterministic policy engine. |
-| **Donut Challenge Hooks** | Bottom of `app.py` | Pre-built commented-out LangGraph nodes (`translate_dispute_email()`, `calculate_tax()`) ready for rapid live judging twists. |
+| **Extension Hooks** | Bottom of `app.py` | Pre-built commented-out LangGraph nodes (`translate_dispute_email()`, `calculate_tax()`) ready to wire into the graph. |
+| **Multi-Client Workspaces** | Left Sidebar (`Client Workspace`) | Isolated clients/tenants backed by `storage.py`; each has its own audit history, policy set, and ledger. |
+| **Batch Leakage Audit (Client Mode)** | Tab (`Batch Leakage Audit`) | Pairs many uploaded PO/Invoice files (PDF/TXT/ZIP) at once via `batch_runner.py` and produces a consolidated brief. |
+| **Tally / Zoho CSV Export** | Tab (`Batch Leakage Audit`, `CFO Boardroom`) | Consolidated batch findings exportable as Tally/Zoho-compatible CSV alongside the PDF/Markdown Executive Brief. |
+| **Inbox Watcher** | `python app.py` background task | Polls a folder, Google Drive folder, or Gmail IMAP inbox and auto-ingests new PO/Invoice pairs into the batch engine (`inbox_watcher.py`). |
+| **Gemini Structured JSON Parsing** | PO/Invoice parsing layer | `structured_parser.py` asks Gemini for structured PO/Invoice JSON (with a deterministic regex+GST parser as a safety net) and runs hashed-cosine "Gyansutr RAG" clause retrieval on top. |
 
 ---
 
@@ -80,6 +90,10 @@ ZeroTouch-AP-Auditor/
 ├── policies.json                 # Externalized active policy ruleset (POL-001, POL-002, ...)
 ├── executive_brief.py            # Citation-backed Executive Boardroom Brief (PDF, Markdown, CSV)
 ├── overlord_db.py                # SQLAlchemy ORM persistence + SHA-256 hash-chained compliance ledger
+├── storage.py                    # Multi-client SQLite/Postgres persistence layer (client workspaces)
+├── structured_parser.py          # Gemini Structured JSON + regex/GST PO & Invoice parsing, Gyansutr RAG chunking
+├── batch_runner.py               # Batch Leakage Audit engine (pairs & audits many PO/Invoice files at once)
+├── inbox_watcher.py               # Folder / Google Drive / Gmail IMAP polling -> auto-ingest into batch_runner
 ├── mcp_server.py                 # 11-tool FastMCP stdio server sharing SQL DB & policy engine
 ├── improvement_agent.py          # Governed continuous-improvement policy drafting agent
 ├── requirements.txt              # Runtime Python dependencies
@@ -95,22 +109,23 @@ ZeroTouch-AP-Auditor/
 │   └── create_pitch_deck.py      # Generator for Project_Overlord_Pitch_Deck.pptx
 ├── tests/
 │   ├── test_overlord.py          # Core workflow, XAI chatbot, chaos, Policy Hot-Swap tests
-│   ├── test_donuts.py            # Donut 1 & 2 + Ollama fast-fail integration tests
+│   ├── test_donuts.py            # Policy hot-swap, executive brief & Ollama fast-fail tests
 │   ├── test_policy_engine.py     # JSON/YAML validation, atomic save, clean-match override tests
 │   ├── test_executive_brief.py   # Citation-backed executive brief model & export tests
 │   ├── test_executive_brief_phase2.py # Phase 2 brief citations, ROI, & error padding tests
 │   ├── test_database_mcp.py      # SQLAlchemy persistence, SHA-256 ledger chain, & MCP tool tests
-│   └── test_improvement_agent.py # Governed feedback aggregation & non-auto-activation tests
+│   ├── test_improvement_agent.py # Governed feedback aggregation & non-auto-activation tests
+│   └── test_build_completion.py  # Parser fixes, homepage/theme wiring, blank-input guard, re-audit ledger regressions
 ├── workspace/
 │   ├── receipts/                 # Immutable fsync'd JSONL audit trail (overlord_audit.jsonl)
 │   └── exports/                  # Exported Audit Certificates & Boardroom Briefs
 ├── BUILD_OVERVIEW.md             # Architecture & product positioning guide
 ├── DATABASE_AND_MCP.md           # SQL schema, PostgreSQL setup, and MCP server guide
-├── PITCH_PREP.md                 # Competition pitch timing, judge Q&A, and recovery runbook
-├── DEMO_SCRIPT.md                # 3-minute live Broadway pitch script
-├── PITCH_DECK.md                 # Obsidian pitch deck specification & designer notes
-├── Project_Overlord_Pitch_Deck.pptx # Competition slide deck
-└── SUBMISSION.md                 # Hackathon portal submission copy
+├── PITCH_PREP.md                 # Live demo timing, presenter Q&A, and recovery runbook
+├── DEMO_SCRIPT.md                # 3-minute live demo script (homepage → Scenario A → policy hot-swap → brief)
+├── PITCH_DECK.md                 # Slide-by-slide notes for the 7-slide .pptx + rebuild instructions
+├── Project_Overlord_Pitch_Deck.pptx # Pitch deck
+└── SUBMISSION.md                 # Submission & capability summary
 ```
 
 ---
@@ -126,11 +141,16 @@ Create `.env` from `.env.example` (`.env` is gitignored so keys are never commit
 | `GEMINI_PRO_MODEL` | `gemini-3.5-flash` | Model used for PO verification and XAI Auditor Chatbot. |
 | `GEMINI_VISION_MODEL` | `gemini-3.5-flash` | Multimodal model used for Goods Receipt image verification. |
 | `GEMINI_FALLBACK_MODEL` | `gemini-3.1-flash-lite` | Automatic fallback model if the primary model errors or is unavailable. |
-| `GRADIO_SERVER_PORT` | `7860` | Web server port. |
+| `GRADIO_SERVER_PORT` | `7860` | Web server port (`PORT` wins when both are set; empty/invalid/`0` values fall back to 7860). |
+| `GRADIO_SERVER_NAME` | `0.0.0.0` | Bind address. Set `127.0.0.1` for a local-only run. |
 | `GRADIO_ANALYTICS_ENABLED` | `False` | Disables Gradio telemetry in CI/local demos. |
 | `DATABASE_URL` | *(SQLite fallback)* | Optional managed PostgreSQL connection URL (`postgres://` or `postgresql://`); defaults to local `workspace/overlord.sqlite3`. |
 | `OLLAMA_HOST` | `http://127.0.0.1:11434` | Optional local Ollama endpoint for text-only fallback when Gemini is unavailable. |
 | `OVERLORD_LOCAL_MODEL` | `qwen2.5:5b` | Preferred local Ollama model (`qwen3:4b`, `qwen2.5:3b`, `olmoe:1b-7b` fallbacks supported). |
+| `OVERLORD_DB_PATH` | `workspace/overlord.sqlite3` | Local SQLite path used by the multi-client `storage.py` layer (separate from the legacy `overlord_db.py` ledger). |
+| `OVERLORD_POLICIES_FILE` | `policies.json` | Path to the active hot-swappable policy ruleset. |
+| `OVERLORD_DRIVE_FOLDER_ID` / `GOOGLE_DRIVE_ACCESS_TOKEN` / `GOOGLE_DRIVE_API_KEY` | *(empty)* | Optional Google Drive folder polling for the Inbox Watcher. |
+| `GMAIL_IMAP_HOST` / `GMAIL_ADDRESS` / `GMAIL_APP_PASSWORD` | *(empty)* | Optional Gmail IMAP polling for the Inbox Watcher (use an app password, never your real password). |
 
 ---
 
@@ -171,11 +191,12 @@ ruff check .
 
 ## 7. Golden Path Live Demo Script
 
-1. **Scenario A (`$100` Overcharge):** Leave the default scenario selected (`PO #8842` at `$500.00` vs `INV-2024-001` at `$600.00`) and click **Execute 3-Way Match**. Watch the 5-node telemetry stream (`po_parser` → `vision_agent` → `invoice_parser` → `auditor` → `supervisor`), green/red XAI highlights, and `TOTAL RECOVERED: $100.00`.
+0. **Homepage:** Land on the marketing page and click **Launch Audit Console →** to reveal the dashboard (use **← Home** in the sidebar to get back).
+1. **Scenario A (`$100` Overcharge):** The dashboard opens on the blank "Start Blank — Use Your Own Documents" state by default, so pick **`Scenario A: Unauthorized Setup Fee ($100 Overcharge)`** from the **Scenario** dropdown (`PO #8842` at `$500.00` vs `INV-2024-001` at `$600.00`) and click **Execute 3-Way Match**. Watch the 5-node telemetry stream (`po_parser` → `vision_agent` → `invoice_parser` → `auditor` → `supervisor`), green/red XAI highlights, and `TOTAL RECOVERED: $100.00`.
 2. **XAI Chatbot:** Click **`Why did you flag this?`** (or type `"What is the invoice about?"`) to demonstrate context-grounded reasoning, then optionally test **`What if the invoice was $450?`** or an off-topic guardrail prompt.
 3. **Send Dispute -> Scale Popup:** Click **Send Dispute to Vendor** to fire the green `[SUCCESS]` API banner and the scale ROI toast (`$120,000 saved this year`).
 4. **Scenario B -> Vision XAI Bounding Box:** Switch **Demo Scenario** to **`Scenario B: Short-Delivery GPU Fraud ($2,000 Overcharge)`** and click **Execute 3-Way Match**. Show the red bounding box drawn directly on `02 / GOODS RECEIPT` and `[VISION XAI] Bounding box drawn over missing inventory.`.
-5. **UPI Checkout:** Click **Proceed to Payment** to display the dynamically generated UPI QR (`9458175464@yesfam`), then click **Simulate Payment Success** to update the Compliance Ledger.
+5. **UPI Settlement Preview:** Click **Proceed to Payment** to display the generated QR for the configured payee (`OVERLORD_UPI_ID`, default `demo@overlord`), then click **Simulate Payment Success** to update the Compliance Ledger.
 6. **CFO Boardroom:** Open the **CFO Boardroom** tab and adjust the 3 sliders to project annual enterprise savings.
 
 ---
@@ -186,8 +207,15 @@ Overlord persists audit runs, rule violations, policy revisions, human reviewer 
 
 - **Build & Architecture Overview:** [BUILD_OVERVIEW.md](BUILD_OVERVIEW.md)
 - **Database Schema & MCP Guide:** [DATABASE_AND_MCP.md](DATABASE_AND_MCP.md)
-- **Pitch Prep, Judge Q&A & Runbook:** [PITCH_PREP.md](PITCH_PREP.md)
-- **Competition Slide Deck:** [Project_Overlord_Pitch_Deck.pptx](Project_Overlord_Pitch_Deck.pptx)
-- **3-Minute Live Pitch Script:** [DEMO_SCRIPT.md](DEMO_SCRIPT.md)
-- **Pitch Deck Spec:** [PITCH_DECK.md](PITCH_DECK.md)
-- **Hackathon Portal Submission Copy:** [SUBMISSION.md](SUBMISSION.md)
+- **Demo Prep, Q&A & Runbook:** [PITCH_PREP.md](PITCH_PREP.md)
+- **Pitch Deck:** [Project_Overlord_Pitch_Deck.pptx](Project_Overlord_Pitch_Deck.pptx)
+- **3-Minute Live Demo Script:** [DEMO_SCRIPT.md](DEMO_SCRIPT.md)
+- **7-Slide Deck Notes & Rebuild Instructions:** [PITCH_DECK.md](PITCH_DECK.md)
+- **Submission & Capability Summary:** [SUBMISSION.md](SUBMISSION.md)
+
+## Sample scenarios, review queue, login, backups
+
+- Homepage **Try Scenario A/B/C** buttons open the console with sample data.
+- **Review Queue** tab: approve/reject held invoices; decisions feed the improvement agent.
+- Optional login: set `OVERLORD_AUTH_USERS` (see `.env.example`).
+- `python backup.py --dest backups` for a SQLite backup; `OVERLORD_LOG_LEVEL` controls JSON logs.

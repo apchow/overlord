@@ -65,6 +65,27 @@ Each reported exception carries four evidence slots:
 
 Export is guarded until the current audit is complete.
 
+### 7. Marketing homepage
+
+The app's first screen is a product-story homepage, not the dashboard. It restates the Detect → Prove → Control → Learn sequence and the four headline capabilities, carries the same theme switcher as the console, and ends on a single **Launch Audit Console** call to action. Clicking it swaps a Gradio `Column`'s visibility for the dashboard's; a **← Home** control in the console sidebar reverses it. No state is lost either way — it is a visibility toggle, not a page reload.
+
+### 8. Functional-app input guard
+
+The console no longer treats a blank Purchase Order or Invoice box as "use the demo." The default scenario is a genuinely empty "Start Blank — Use Your Own Documents" entry, and three layers that used to backfill Scenario A's data were removed: the live parse functions (`parse_po_document` / `parse_invoice_document`), the regex/GST fallback literals in `structured_parser.py`, and the upload-extraction fallback. Clicking **Execute** with either document still empty is blocked with an `INPUT REQUIRED` message naming exactly what is missing, instead of silently auditing sample data.
+
+### 9. Display theme
+
+A top-bar `☀ Light / ☾ Dark / ◐ System` switch (present on both the homepage and the dashboard) toggles a CSS class and `color-scheme` meta tag, persists the choice to `localStorage`, and falls back to `prefers-color-scheme` when set to System. Both copies of the switch are wired to the same apply/init JavaScript so changing either one keeps both in sync, including across the homepage ↔ console transition.
+
+### 10. Commercial MVP (Sprints 1–4)
+
+Beyond the single-tenant demo loop, the build adds a small commercial layer:
+
+- **Multi-client workspaces** (`storage.py`) — isolated SQLite/Postgres-backed clients, each with its own audit history, policy set, and ledger.
+- **Batch Leakage Audit** (`batch_runner.py`) — pairs many uploaded PO/Invoice files (PDF/TXT/ZIP) in one pass and produces a consolidated PDF/Markdown brief plus a Tally/Zoho-compatible CSV export.
+- **Gemini Structured JSON parsing** (`structured_parser.py`) — asks Gemini for structured PO/Invoice JSON with a deterministic regex+GST parser as a safety net, plus hashed-cosine "Gyansutr RAG" clause retrieval.
+- **Inbox Watcher** (`inbox_watcher.py`) — polls a folder, a Google Drive folder, or a Gmail IMAP inbox and auto-ingests new PO/Invoice pairs into the batch engine.
+
 ## Runtime / build framework
 
 ### Application composition
@@ -100,7 +121,8 @@ Tests cover core audit behavior, policy JSON/YAML parsing, Scenario C custom-pol
 
 ## Operator walkthrough
 
-1. Choose a scenario or upload/edit PO and invoice content; add the goods-receipt image if needed.
+0. From the homepage, click **Launch Audit Console** to enter the dashboard (**← Home** returns to the homepage at any time).
+1. The console opens blank by default — paste/upload real PO and invoice content, or choose a sample scenario from the dropdown; add the goods-receipt image if needed. Leaving a document empty and clicking Execute is blocked with an `INPUT REQUIRED` prompt rather than silently running demo data.
 2. Select the audit mode and LLM engine. The engine setting affects assistive text calls, not deterministic policy math.
 3. Click **Execute 3-Way Match** and follow the node telemetry and evidence panels.
 4. Use the Ask panel for a citation-oriented explanation; check the actual source view and policy result before acting.

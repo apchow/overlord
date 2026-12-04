@@ -22,7 +22,7 @@ RUN apt-get update \
 COPY requirements.txt ./
 RUN pip install -r requirements.txt
 
-COPY app.py storage.py batch_runner.py structured_parser.py inbox_watcher.py policy_engine.py executive_brief.py overlord_db.py mcp_server.py improvement_agent.py policies.json sample_policy_rule.json ./
+COPY app.py auth.py backup.py logging_setup.py storage.py batch_runner.py structured_parser.py inbox_watcher.py policy_engine.py executive_brief.py overlord_db.py mcp_server.py improvement_agent.py policies.json sample_policy_rule.json ./
 COPY tests ./tests
 
 # Runtime artefacts (ledger + certificates) live here; mount a volume to persist.

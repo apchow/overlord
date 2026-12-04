@@ -441,7 +441,7 @@ def build_brief_data(
         impact = invoice_total if action.upper().startswith(("BLOCK", "HOLD")) else max(variance, round(invoice_total * 0.25, 2))
         exceptions.append({
             "exception_id": rule_id,
-            "source": "Donut 1 // Policy Engine",
+            "source": "Policy Engine",
             "title": f"{rule_id}: {rule_name}",
             "severity": severity,
             "reason": reason,
@@ -958,7 +958,7 @@ def _render_brief_html(brief: dict[str, Any]) -> str:
     <div style="font-family: Helvetica, Arial, sans-serif; color: #0F172A; font-size: 9.5pt; line-height: 1.4;">
       <div style="background: #0A0B0E; color: #FFFFFF; padding: 14px 16px; border-bottom: 4px solid #10B981; margin-bottom: 12px;">
         <div style="font-size: 8pt; color: #34D399; letter-spacing: 1px; font-weight: 700;">
-          PROJECT OVERLORD // PS-BA1 FINANCIAL DEFENSE ENGINE
+          PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE
         </div>
         <div style="font-size: 16pt; font-weight: 700; margin-top: 3px;">
           EXECUTIVE BOARDROOM AUDIT BRIEF

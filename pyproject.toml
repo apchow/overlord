@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "Project Overlord - zero-touch 3-way AP reconciliation (PO vs Goods Receipt vs Invoice) with LangGraph, Gemini and a Gradio mission-control UI."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Proprietary - hackathon submission (PS-BA1)" }
+license = { text = "Proprietary" }
 keywords = ["accounts-payable", "audit", "langgraph", "gemini", "gradio", "xai"]
 classifiers = [
     "Programming Language :: Python :: 3",

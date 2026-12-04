@@ -364,4 +364,49 @@ Check sidebar stickiness by scrolling, then re-running the button check. `y` sho
 - Server starts reliably with `python app.py` once `ssr_mode=False` is set.
 - No light-background blocks detected before or during an audit run.
 
+---
+
+## 12. Session update — functional-app conversion & homepage
+
+Several of the limitations in Section 10 above are now out of date; this section records what changed and supersedes it where they conflict.
+
+**What shipped:**
+- **Marketing homepage.** The app now opens on a product-story page (`Detect → Prove → Control → Learn`, the same positioning copy as `BUILD_OVERVIEW.md`) with a **Launch Audit Console** button; the console is a hidden `gr.Row` (`dashboard_shell`) that the button reveals, with a **← Home** sidebar control to go back. Both pages share one theme switcher, kept in sync via the existing apply/init JS now wired to both `gr.Radio` instances.
+- **No more silent demo substitution.** A blank PO or Invoice used to fall back to Scenario A's hardcoded data in three separate places (`parse_po_document`/`parse_invoice_document`, the regex/GST fallback literals in `structured_parser.py`, and the upload-extraction closures). All three were removed. The default scenario is now a genuinely empty "Start Blank — Use Your Own Documents" entry, and clicking **Execute** with either document still empty is blocked with an `INPUT REQUIRED` message naming exactly what's missing.
+- **Demo-leakage fix.** A custom PO/invoice with a missing field (no `VENDOR:` line, no total, etc.) used to silently receive Scenario A's exact identifiers (`PO #8842`, `Apex Cognitive Systems LLC`, `$500.00`, `INV-2024-001`, `$600.00`) as a "default". Those per-field fallbacks are now neutral (`PO-UNSPECIFIED`, `(Vendor Not Specified)`, `$0.00`, etc.) so an unrelated real document never inherits the demo's identity.
+- **Several correctness fixes found via hands-on end-to-end testing** (not just unit tests): numbered PO/invoice line items containing words like "TOTAL" or "ITEM" were being skipped as summary rows; Scenario B's short-shipment case was narrated as an "unauthorized fee" in both the dispute email and the XAI chatbot; a stale Vision XAI bounding-box image could leak into a later, clean scenario; `simulate_payment_success` always hardcoded `$500.00` regardless of the audited PO amount; the Compliance Ledger double-counted a PO/invoice pair when it was re-audited; and running the Batch Audit UI under `python app.py` crashed with `'Dropdown' object has no attribute '_id'` because `batch_runner.py`'s lazy `import app` re-executed the whole module — fixed with a `sys.modules` alias guard.
+- Regression tests for all of the above live in `tests/test_build_completion.py`. Full suite: 43 passed, `ruff check .` clean.
+
+**Still true / unchanged from Section 10:** no authentication (local/demo use only); the LLM-assisted narrative text is not a real OCR/pricing engine — deterministic math and policy holds remain the source of truth; production hardening (auth, tenant isolation, secrets, backups, observability) is still a pre-launch task, not something this pass added.
+
 **Last verified:** November 24, 2026
+
+---
+
+## 13. Reconciliation with the parallel workspace build
+
+A second copy of this project existed at `folderAp\workspace-01a2167b-9458-7547-ab45-96e97b85c29e\overlord`. It was compared file by file against this repository, with each file's content checked against every version in this repo's git history (line endings normalized).
+
+**What it turned out to be:** an older snapshot of this same project, not a separate product. All five of its commits (`2e724e3` … `161a93f`) are already ancestors of this repo's history. Its uncommitted working-tree edits are the "parallel build" that was already folded in here by commit `6762bd3` (SQL/hash-chained ledger, MCP server, improvement agent, policy and brief engines). `policy-hot-swap.patch` in that folder is just those same edits exported as a diff.
+
+**Ported in (the only places it was ahead):**
+- `PITCH_DECK.md`: this repo's copy still described an old 4-slide design spec, while `Project_Overlord_Pitch_Deck.pptx` and `scripts/create_pitch_deck.py` (identical in both folders) build a 7-slide deck. Adopted the secondary's slide-by-slide notes, which match the real deck, and updated them for the homepage and blank-by-default console.
+- `DEMO_SCRIPT.md`: adopted the secondary's script, which covers both live-judging features (policy hot-swap, executive brief) and fixes this repo's "4-node LangGraph" error. Adapted it to the current UI: the homepage → **Launch Audit Console** step, picking Scenario A from the dropdown (the console now opens blank), and the real button labels (`➕ Add Rule & Re-Run Audit`, `📄 Export Executive Brief`, action `BLOCK_PAYMENT`). Its key stage claim, that a `vendor_name contains_any CloudScale Security` rule blocks the clean Scenario C, is now a regression test (`test_demo_script_vendor_rule_blocks_clean_scenario_c`).
+- `SUBMISSION.md`: kept this repo's copy and added the secondary's governance and claims wording (the improvement agent never silently activates controls; demo figures are seeded results, not realized savings), plus a sentence on the functional-mode input guard.
+
+**Deliberately not ported (this repo already has a newer or superset version):** `app.py` (2,836 vs 5,652 lines; its two unique helpers belong to its own hot-swap UI, which this repo implements differently), `executive_brief.py`, `policy_engine.py` (this repo adds formatted-number coercion, `active` flags, and YAML save), `overlord_db.py` (this repo accepts `id`/`name` aliases), `policies.json`, `.env.example` (the secondary lacks the Ollama block), `pyproject.toml` (the secondary lacks `fastapi` and `qrcode[pil]`), `api/index.py` and `public/index.html` (changed later here), `tests/test_overlord.py` (identical to the old `161a93f` version), and `Project_Overlord_Pitch_Prep_and_Script.pdf` (this repo's 6-page designed version was kept over the secondary's plain 4-page render, which has broken quote characters).
+
+**Known leftover:** the kept pitch-prep PDF still has stale badges (for example "5/5 Pytest Verified"); regenerate it from `PITCH_PREP.md` if it will be handed to judges.
+
+The secondary folder was left untouched as source material.
+
+## 14. Hardening + features added in the latest build pass
+
+- **Homepage sample loader**: three "Try Scenario A/B/C" buttons open the console with that scenario preselected.
+- **Review Queue tab**: held invoices wait for Approve/Reject with a note; decisions are stored (`review_decisions`) and fed to the governed improvement agent as labelled feedback.
+- **Parser**: handles non-dot-leader layouts, `qty @ rate` lines, PO/invoice number variants, European decimal commas, bare-number amounts (`tests/test_parsing_fixtures.py`).
+- **Vercel wrapper** (`public/index.html`) now follows light/dark instead of forcing dark. Phone-width (<760px) theme bar fixed.
+- **Login (optional)**: `auth.py`, env `OVERLORD_AUTH_USERS` / `OVERLORD_AUTH_USER`+`OVERLORD_AUTH_PASSWORD`. Off by default. Blocks client switching and client creation per user.
+  **Known limit:** audit/ledger handlers still read the shared in-process "active client" state, so two simultaneous users on different clients can see each other's context. For true multi-tenant use, run one deployment per client group or refactor that state into per-session `gr.State`.
+- **Logging/backups**: `logging_setup.py` (JSON lines, `OVERLORD_LOG_LEVEL`), `backup.py` (online SQLite backup + retention; schedule daily). Keep secrets in env vars only, never in the repo.
+- **Not verifiable here**: real Vercel deploy, `docker build` (Docker Hub blocked), live Gemini runs, real Gmail/Drive watcher. UI currency symbol is always `$`.

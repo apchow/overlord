@@ -1,70 +1,46 @@
-# PROJECT OVERLORD: Financial Defense Engine (PS-BA1) — 4-Slide Pitch Deck Specification
+# Project Overlord — Competition Pitch Deck
 
-**Track:** Business Automation (`PS-BA1`: Autonomous Three-Way Invoice, Purchase Order & Goods-Receipt Reconciliation Bot)  
-**Global Design System:**
-- **Canvas Background:** Obsidian Void `#0A0B0E`
-- **Card / Panel Surface:** `#12141A` with `1px` hairline borders `#2A2D37`
-- **Primary Accent:** Neon Emerald `#10B981` (Verified / ROI / Flow)
-- **Alert Accent:** Signal Crimson `#EF4444` (Discrepancy / Bounding Box)
-- **Typography:** `Inter` (Bold headlines & crisp body copy) + `JetBrains Mono` (KPIs, tags, agent telemetry, architecture labels)
+**Focus:** 3-Way Match Financial Defense Engine  
+**Deck file:** `Project_Overlord_Pitch_Deck.pptx` (16:9, 7 slides)  
+**Source generator:** `scripts/create_pitch_deck.py`  
+**Visual language:** Obsidian dark background, emerald for verified/approved, signal red for exceptions, amber for human review. Built from editable PowerPoint vector shapes; no external assets required.
 
----
+## Slide 1 — Stop invoice leakage before payment
+The PO, Goods Receipt, and Invoice are disconnected evidence sources. Overlord brings them together, explains exceptions, and holds payment for review. State the problem without making an unsupported industry-loss claim.
 
-## Slide 1: The Problem & The Hook
-- **Layout:** Asymmetric 2-column split (Left 60%: bold headline, bullet stack, bottom green solution bar; Right 40%: visual graphic).
-- **Headline:** Enterprises Bleed Millions to "The Fragmented Match"
-- **Sub-headline:** Why Accounts Payable is broken.
-- **Bullet Points (The PS-BA1 Problem):**
-  - AP teams manually reconcile three disconnected documents: **Purchase Orders (PO)**, **Goods Receipts (GR)**, and **Invoices**.
-  - **The Leakage:** Companies pay inflated vendor rates (hidden fees) OR pay for goods that were never delivered (short-shipments).
-  - **The Cost:** Millions lost annually due to human error, slow manual workflows, and zero real-time auditing.
-- **The Solution (Bottom Highlight Callout — `#10B981` left border):**
-  `PROJECT OVERLORD — A fully autonomous 3-Way Match Financial Defense Engine.`
-- **Designer Visual / Background Note:** Dark `#0A0B0E` grid canvas with three fractured, floating document wireframes (`PO`, `GR`, `INVOICE`) connected by broken red dashed lines (`#EF4444`) leaking glowing red dollar icons into a void, contrasted by a crisp `#10B981` laser-shield line at the bottom representing Project Overlord intercepting the bleed.
+## Slide 2 — Five-node audit engine
+Show the actual LangGraph flow: PO Parser → Vision Agent → Invoice Parser → Auditor → Supervisor. Explain that Python performs arithmetic and deterministic policy checks; Gemini is an optional document/vision assist, not the source of truth for math. Safe fallbacks keep the demo operational offline.
 
----
+## Slide 3 — Three seeded proof cases
+- **A:** PO $500 vs invoice $600 with a $100 setup fee.
+- **B:** 10 units ordered, 8 delivered, and $2,000 billed for missing units; Vision XAI highlights the discrepancy.
+- **C:** $1,200 PO and $1,200 invoice; clean by default, but a custom policy can still force a hold.
 
-## Slide 2: The Architecture (How It Works)
-- **Layout:** Top tech-stack pill bar, center 5-node horizontal LangGraph pipeline diagram (`#12141A` cards connected by `#10B981` glowing arrows), bottom full-width Output Banner.
-- **Headline:** Zero-Touch Orchestration
-- **The Tech Stack (JetBrains Mono Pill Strip):**
-  `LangGraph (Multi-Agent State Machine)` + `Gemini 1.5 Pro (Long-context)` + `Gemini Vision (Multimodal)` + `Gradio (Obsidian Dark-Mode UI)`
-- **The 5-Agent Swarm:**
-  1. **PO Parser:** Extracts authorized rates and quantities.
-  2. **Vision Agent:** Physically verifies the Goods Receipt image.
-  3. **Invoice Parser:** Extracts billed line items.
-  4. **Auditor Agent:** Flags the discrepancy.
-  5. **Supervisor Agent:** Mathematically verifies the Auditor's work to eliminate hallucinations.
-- **The Output (Bottom Card — `#10B981` Glow):**
-  An instant, legally grounded vendor dispute email.
-- **Designer Visual / Background Note:** Deep `#0D0F14` circuit-board / terminal grid background. Render the 5 agents as sequential dark `#12141A` state-machine nodes (`START → 01 → 02 → 03 → 04 → 05 → END`) with `JetBrains Mono` edge labels (`[STATE: ROUTING]`, `600 - 500 = 100 VERIFIED`), visually emphasizing Node 5 (`Supervisor Agent`) acting as a deterministic mathematical firewall above Node 4 (`Auditor Agent`).
+The console opens blank ("Start Blank — Use Your Own Documents"), so each case is picked from the **Scenario** dropdown. The blank default is a point to make in its own right: a real user's documents are never quietly swapped for demo data.
 
----
+## Slide 4 — Donut 1: Zero-Code Policy Hot-Swap
+Use the Quick Rule Builder or JSON/YAML editor to add a rule. The engine validates it, hot-reloads the config, evaluates it deterministically, and forces a red payment-blocked exception—even on Scenario C. Show rule ID, severity, reason, action, and the supervisor verification.
 
-## Slide 3: The Killer Features (Why We Win)
-- **Layout:** 2×2 Obsidian Bento Grid (`#12141A` cards, `1px` `#2A2D37` borders, crisp icon + `JetBrains Mono` badge on top-right of each card).
-- **Headline:** Beyond Automation: XAI, Vision, and Instant Settlement
-- **Card 1 — Feature 1: Vision XAI Bounding Boxes**
-  If a vendor short-ships 8 GPUs instead of 10, the AI literally draws a red bounding box over the missing inventory in the warehouse photo.
-- **Card 2 — Feature 2: Chaos Mode**
-  A built-in adversarial toggle that tests the Vision AI live on stage to prove it isn't hardcoded.
-- **Card 3 — Feature 3: UPI Payment Gateway**
-  Once the correct amount is verified, the system dynamically generates a UPI QR code for instant, automated settlement.
-- **Card 4 — Feature 4: The CFO Boardroom**
-  Live ROI calculator showing exactly how much money the company saves at scale.
-- **Designer Visual / Background Note:** Subtle `#0A0B0E` vignette with 4 high-contrast UI micro-crops inside each Bento card: (1) warehouse receipt photo with a pulsing `#EF4444` bounding box labeled `MISSING INVENTORY: 2 OF 10 UNITS`, (2) amber-accented `CHAOS MODE` toggle emitting `[VISION ALERT]`, (3) neon-emerald `#10B981` UPI QR matrix on `#0D0F14`, and (4) Bloomberg-style green ROI projection bar reading `$900,000+ ANNUAL SAVINGS`.
+## Slide 5 — Donut 2: One-Click Executive Brief
+Generate PDF, Markdown, or CSV from the current completed audit. Show processed documents and line items, overcharge exposure, payment hold amount, top exceptions, and exact source-line / clause / metric / telemetry citations. Exposure figures are shown separately to avoid double-counting.
 
----
+## Slide 6 — Durable evidence and governed improvement
+SQLAlchemy stores audit runs, policy revisions, reviewer feedback, and violations; local SQLite is the default and PostgreSQL is supported with `DATABASE_URL`. A hash-chained SQL event table and JSONL compatibility ledger provide auditable history. The learning agent proposes policy changes only from repeated independent human feedback; approval is required before hot-swapping. MCP stdio exposes 11 controlled tools.
 
-## Slide 4: The Demo & Business Impact
-- **Layout:** Left 45%: Vertical 5-step Live Demo Flow timeline; Right 55%: Large hero Mission Control screenshot + bottom full-width Closing Statement banner.
-- **Headline:** Recovering $900,000+ Annually in 3 Seconds *(or "$X Million in 3 Seconds" customized to target enterprise scale)*
-- **The Live Demo Flow:**
-  - **01.** Load PO & Invoice.
-  - **02.** Gemini Vision verifies the Goods Receipt.
-  - **03.** Supervisor Agent verifies the math.
-  - **04.** System drafts the dispute email.
-  - **05.** One-click UPI payment.
-- **The Close (Centered Hero Statement — High-Contrast `#FFFFFF` + `#10B981`):**
-  > "We didn't just build a hackathon project. We built the future of Accounts Payable. We are Project Overlord."
-- **Designer Visual / Background Note:** Full-bleed dark `#0A0B0E` backdrop featuring a slight perspective mock of the live **Project Overlord Mission Control** dashboard glowing with `TOTAL RECOVERED: $100.00` in `#10B981` and the `DISCREPANCY DETECTED` `#EF4444` alert card, flanked by crisp `JetBrains Mono` step indicators (`01` through `05`) and a subtle emerald radial glow behind the closing statement.
+## Slide 7 — Close
+“Overlord turns three disconnected documents into a decision that is explainable, changeable, and traceable.” The $100 figure is the exact seeded Scenario A variance. CFO calculator values are scenario projections, not audited historical savings.
+
+## What to show in the 4-minute demo
+1. From the homepage, click **Launch Audit Console →**, pick Scenario A, and show its $100 discrepancy.
+2. Switch to Scenario C; use the Quick Rule Builder to block the known vendor, then point to the red policy card.
+3. Export the boardroom PDF and show its exact PO vendor-line citation and policy telemetry.
+4. Briefly show the 5-node pipeline and governed reviewer-feedback loop.
+
+See [DEMO_SCRIPT.md](DEMO_SCRIPT.md) for the timed spoken script.
+
+## Rebuild the deck
+Install the optional authoring dependency (`pip install python-pptx`) and run:
+
+```bash
+python scripts/create_pitch_deck.py
+```

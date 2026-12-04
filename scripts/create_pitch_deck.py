@@ -92,7 +92,7 @@ def base_slide(prs, index, section):
     textbox(slide, 0.55, 0.22, 4.8, 0.25, f"PROJECT OVERLORD  /  {section.upper()}",
             size=9, color=GREEN, bold=True, font=MONO, margin=0)
     line(slide, 0.55, 7.12, 12.78, 7.12, color=BORDER, width=0.8)
-    textbox(slide, 0.6, 7.19, 5.0, 0.18, "PS-BA1  •  FINANCIAL DEFENSE ENGINE", size=8, color=MUTED, font=MONO, margin=0)
+    textbox(slide, 0.6, 7.19, 5.0, 0.18, "FINANCIAL DEFENSE ENGINE", size=8, color=MUTED, font=MONO, margin=0)
     textbox(slide, 11.75, 7.18, 1.0, 0.2, f"{index:02d} / 07", size=8, color=MUTED, font=MONO,
             align=PP_ALIGN.RIGHT, margin=0)
     return slide
@@ -106,7 +106,7 @@ def title(slide, headline, subline=None):
 
 def add_cover(prs):
     slide = base_slide(prs, 1, "The problem")
-    pill(slide, 0.7, 0.9, 2.25, "3-WAY MATCH  /  PS-BA1", color=GREEN)
+    pill(slide, 0.7, 0.9, 2.25, "3-WAY MATCH", color=GREEN)
     textbox(slide, 0.7, 1.55, 6.2, 1.55, "Stop invoice leakage\nbefore it becomes a payment.", size=34, bold=True, margin=0)
     textbox(slide, 0.72, 3.45, 5.65, 0.95,
             "Accounts Payable decisions are spread across purchase orders, delivery evidence, and vendor invoices. Overlord reconciles those records and shows its evidence before money moves.",
@@ -293,7 +293,7 @@ def build_deck() -> Path:
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
-    prs.core_properties.title = "Project Overlord | PS-BA1 Financial Defense Engine"
+    prs.core_properties.title = "Project Overlord | Financial Defense Engine"
     prs.core_properties.subject = "Competition pitch deck; includes both weighted Donut challenges"
     prs.core_properties.author = "Project Overlord"
     for builder in (add_cover, add_architecture, add_scenarios, add_policy_donut,
