@@ -38,6 +38,7 @@ from html import escape
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
+import gradio as gr
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -46,7 +47,6 @@ from PIL import Image, ImageDraw
 
 import auth
 import batch_runner
-import gradio as gr
 import inbox_watcher
 import overlord_db
 import policy_engine
