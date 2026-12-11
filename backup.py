@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import sqlite3
 import sys
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import storage
@@ -22,7 +22,7 @@ def backup(db_path: str | Path, dest: str | Path, keep: int = 14) -> Path:
         raise FileNotFoundError(f"database not found: {src}")
     out_dir = Path(dest)
     out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / f"{src.stem}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%f')}.sqlite"
+    target = out_dir / f"{src.stem}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f')}.sqlite"
     source = sqlite3.connect(src)
     copy = sqlite3.connect(target)
     try:
