@@ -50,6 +50,7 @@ py-modules = ["app", "storage", "batch_runner", "structured_parser", "inbox_watc
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-q"
 filterwarnings = [
     "ignore::DeprecationWarning",
