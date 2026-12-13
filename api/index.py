@@ -26,7 +26,8 @@ if os.environ.get("VERCEL") and not os.environ.get("OVERLORD_WORKSPACE_DIR"):
 import gradio as gr  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
 
-from app import demo  # noqa: E402
+import auth  # noqa: E402
+from app import OVERLORD_CSS, OVERLORD_HEAD, OVERLORD_THEME, demo  # noqa: E402
 
 fastapi_app = FastAPI(title="Project Overlord // Financial Defense Engine")
 
@@ -36,4 +37,17 @@ def health() -> dict[str, str]:
     return {"status": "ok", "service": "project-overlord"}
 
 
-app = gr.mount_gradio_app(fastapi_app, demo, path="/")
+# Mirror app.py's demo.launch() settings. In Gradio 6 the theme, CSS, head and sign-in
+# are given at launch or mount time, not on gr.Blocks, so without them here the
+# Vercel deploy loses its styling and skips the sign-in configured via env vars.
+app = gr.mount_gradio_app(
+    fastapi_app,
+    demo,
+    path="/",
+    auth=auth.authenticate if auth.auth_enabled() else None,
+    auth_message="Project Overlord — sign in to open the audit console.",
+    theme=OVERLORD_THEME,
+    css=OVERLORD_CSS,
+    head=OVERLORD_HEAD,
+    ssr_mode=False,
+)
