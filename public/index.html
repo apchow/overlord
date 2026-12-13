@@ -97,7 +97,7 @@
           <h1>Configure Backend URL for Static Proxy Mode</h1>
           <p>To use Vercel as an instant static Obsidian wrapper around a Hugging Face Space or Docker host (recommended if <code>api/index.py</code> exceeds Vercel's 250 MB Python bundle limit):</p>
           <p>1. Set <code>OVERLORD_BACKEND_URL</code> in <code>public/index.html</code> to your live Space/Render URL.</p>
-          <p>2. Update <code>vercel.json</code> to serve <code>public/index.html</code>.</p>
+          <p>2. Remove <code>public/</code> from <code>.vercelignore</code> and update <code>vercel.json</code> to serve <code>public/index.html</code>.</p>
         </div>
       `;
     }

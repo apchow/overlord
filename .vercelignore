@@ -12,3 +12,7 @@ tests/
 *.md
 workspace/receipts/*.jsonl
 workspace/exports/*.json
+
+# Static proxy wrapper (see public/index.html). Vercel serves public/ ahead of the
+# api/index.py rewrite, so shipping it would hide the real app at "/".
+public/

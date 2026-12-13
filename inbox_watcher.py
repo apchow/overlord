@@ -33,8 +33,9 @@ import storage
 from executive_brief import export_batch_executive_brief
 
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_WATCH_ROOT = BASE_DIR / "workspace" / "inbox"
-DEFAULT_EXPORT_ROOT = BASE_DIR / "workspace" / "exports"
+WORKSPACE_DIR = Path(os.environ.get("OVERLORD_WORKSPACE_DIR") or BASE_DIR / "workspace")
+DEFAULT_WATCH_ROOT = WORKSPACE_DIR / "inbox"
+DEFAULT_EXPORT_ROOT = WORKSPACE_DIR / "exports"
 SUPPORTED_WATCH_EXTS: set[str] = {".pdf", ".txt", ".zip", ".png", ".jpg", ".jpeg", ".webp"}
 
 

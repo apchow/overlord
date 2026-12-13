@@ -107,7 +107,9 @@ class LedgerHead(Base):
     event_count: Mapped[int] = mapped_column(Integer, default=0)
 
 
-_workspace = Path(__file__).resolve().parent / "workspace"
+# OVERLORD_WORKSPACE_DIR moves every runtime write (databases, receipts, exports, inbox)
+# out of the code folder, which is read-only on serverless hosts such as Vercel.
+_workspace = Path(os.environ.get("OVERLORD_WORKSPACE_DIR") or Path(__file__).resolve().parent / "workspace")
 _workspace.mkdir(parents=True, exist_ok=True)
 _DEFAULT_URL = f"sqlite:///{(_workspace / 'overlord.sqlite3').as_posix()}"
 _engine: Engine | None = None
