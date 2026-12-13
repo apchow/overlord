@@ -658,6 +658,10 @@ def _create_default_gr_image() -> str:
 
 
 DEFAULT_GR_IMAGE_PATH = _create_default_gr_image()
+# Serve the built-in receipt straight from its path instead of Gradio's per-process cache.
+# Every process writes the same file at import, so on hosts that spread requests across
+# several copies of the app (Vercel), the image URL works whichever copy answers it.
+gr.set_static_paths([DEFAULT_GR_IMAGE_PATH])
 
 
 def preprocess_gr_image(img_path: str) -> tuple[str, str]:
@@ -5553,17 +5557,21 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         queue=False,
     )
 
+    # These quick, stateless handlers skip Gradio's queue. A queued event is a join request plus
+    # a separate result stream, and on Vercel those can reach different copies of the app, so the
+    # result never arrives. Unqueued, each is one request that gets its answer back directly.
     scenario_selector.change(
         fn=_on_scenario_change,
         inputs=[scenario_selector, audit_mode, apply_tax_toggle],
         outputs=[po_text_box, inv_text_box, po_html, invoice_html, gr_image],
+        queue=False,
     )
-    po_upload.change(fn=_on_po_upload, inputs=[po_upload], outputs=[po_text_box, po_html])
-    inv_upload.change(fn=_on_inv_upload, inputs=[inv_upload, audit_mode, apply_tax_toggle], outputs=[inv_text_box, invoice_html])
-    po_text_box.change(fn=lambda t: render_po_html_from_text(t, highlight=False), inputs=[po_text_box], outputs=[po_html])
-    inv_text_box.change(fn=lambda t, m, tax: render_invoice_html_from_text(t, m, apply_tax=tax, flagged=False), inputs=[inv_text_box, audit_mode, apply_tax_toggle], outputs=[invoice_html])
-    audit_mode.change(fn=lambda t, m, tax: render_invoice_html_from_text(t, m, apply_tax=tax, flagged=False), inputs=[inv_text_box, audit_mode, apply_tax_toggle], outputs=[invoice_html])
-    apply_tax_toggle.change(fn=lambda t, m, tax: render_invoice_html_from_text(t, m, apply_tax=tax, flagged=False), inputs=[inv_text_box, audit_mode, apply_tax_toggle], outputs=[invoice_html])
+    po_upload.change(fn=_on_po_upload, inputs=[po_upload], outputs=[po_text_box, po_html], queue=False)
+    inv_upload.change(fn=_on_inv_upload, inputs=[inv_upload, audit_mode, apply_tax_toggle], outputs=[inv_text_box, invoice_html], queue=False)
+    po_text_box.change(fn=lambda t: render_po_html_from_text(t, highlight=False), inputs=[po_text_box], outputs=[po_html], queue=False)
+    inv_text_box.change(fn=lambda t, m, tax: render_invoice_html_from_text(t, m, apply_tax=tax, flagged=False), inputs=[inv_text_box, audit_mode, apply_tax_toggle], outputs=[invoice_html], queue=False)
+    audit_mode.change(fn=lambda t, m, tax: render_invoice_html_from_text(t, m, apply_tax=tax, flagged=False), inputs=[inv_text_box, audit_mode, apply_tax_toggle], outputs=[invoice_html], queue=False)
+    apply_tax_toggle.change(fn=lambda t, m, tax: render_invoice_html_from_text(t, m, apply_tax=tax, flagged=False), inputs=[inv_text_box, audit_mode, apply_tax_toggle], outputs=[invoice_html], queue=False)
     chaos_mode.change(fn=on_chaos_toggle, inputs=[chaos_mode], outputs=None, queue=False)
     llm_engine_selector.change(fn=on_llm_backend_change, inputs=[llm_engine_selector], outputs=None, queue=False)
 
