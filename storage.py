@@ -20,7 +20,8 @@ DEFAULT_CLIENT_NAME = "Default Demo Workspace"
 DB_PATH = Path(
     os.environ.get(
         "OVERLORD_DB_PATH",
-        Path(__file__).resolve().parent / "workspace" / "overlord.db",
+        Path(os.environ.get("OVERLORD_WORKSPACE_DIR") or Path(__file__).resolve().parent / "workspace")
+        / "overlord.db",
     )
 )
 
