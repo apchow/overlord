@@ -21,7 +21,7 @@ classifiers = [
 # Keep these in step with requirements.txt, which is the pinned install path.
 dependencies = [
     "gradio==6.34.0",
-    "langgraph==1.3.5",
+    "langgraph==1.2.25",
     "google-genai>=1.0.0",
     "python-dotenv>=1.0.0",
     "pymupdf>=1.24.0,<2",
