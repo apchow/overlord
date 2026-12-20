@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import math
 import operator
@@ -636,32 +637,110 @@ def reconcile_three_way(
 # 4. ZERO-CRASH PLACEHOLDER & REAL PIL IMAGE PREPROCESSOR
 # ==============================================================================
 
-def _create_default_gr_image() -> str:
-    path = os.path.join(tempfile.gettempdir(), "overlord_gr_dock_scan.png")
+# Each sample scenario gets its own goods-receipt scan, so switching scenarios shows the dock
+# evidence for that PO instead of the setup-fee receipt every time. Blank mode shows a neutral
+# "awaiting upload" card rather than another vendor's receipt.
+_GR_GREEN = (52, 211, 153)
+_GR_GREY = (156, 163, 175)
+_GR_RED = (252, 165, 165)
+_GR_AMBER = (251, 191, 36)
+
+_GR_IMAGE_SPECS: dict[str, dict[str, Any]] = {
+    "Scenario A: Unauthorized Setup Fee ($100 Overcharge)": {
+        "file": "overlord_gr_dock_scan.png",
+        "title": "GOODS RECEIPT // DOCK SCAN #GR-2024-8842",
+        "lines": [
+            ("PO REFERENCE : PO #8842", _GR_GREY),
+            ("VENDOR       : Apex Cognitive Systems LLC", _GR_GREY),
+            ("DELIVERED    : 1x AI Software License (Enterprise)", _GR_GREEN),
+            ("DATE / COND  : 2024-11-24 // EXCELLENT", _GR_GREY),
+            ("SETUP FEE    : NONE LOGGED ON RECEIVING MANIFEST", _GR_RED),
+        ],
+        "stamp": ("STAMP: 1 ITEM DELIVERED", (16, 185, 129)),
+    },
+    "Scenario B: Short-Delivery GPU Fraud ($2,000 Overcharge)": {
+        "file": "overlord_gr_dock_scan_9015.png",
+        "title": "GOODS RECEIPT // DOCK SCAN #GR-2024-9015",
+        "lines": [
+            ("PO REFERENCE : PO #9015 (10x Enterprise GPU Nodes)", _GR_GREY),
+            ("VENDOR       : Vanguard Compute Hardware Inc.", _GR_GREY),
+            ("DELIVERED    : 8x Enterprise GPU Nodes", _GR_AMBER),
+            ("DATE / COND  : 2024-11-18 // 2 BAYS EMPTY", _GR_GREY),
+            ("SHORTFALL    : 2 UNITS NOT RECEIVED", _GR_RED),
+        ],
+        "stamp": ("STAMP: 8 OF 10 RECEIVED", (245, 158, 11)),
+        # 10 bays in two rows; the last two sit inside the area the Vision XAI box outlines.
+        "bays": (8, 10),
+    },
+    "Scenario C: Clean 3-Way Match ($0.00 Variance)": {
+        "file": "overlord_gr_dock_scan_8850.png",
+        "title": "GOODS RECEIPT // DELIVERY NOTE #GR-2024-8850",
+        "lines": [
+            ("PO REFERENCE : PO #8850", _GR_GREY),
+            ("VENDOR       : CloudScale Security Corp.", _GR_GREY),
+            ("DELIVERED    : 1x Annual SOC2 Compliance Suite", _GR_GREEN),
+            ("DATE / COND  : 2024-11-14 // ACTIVATED", _GR_GREY),
+            ("EXTRAS       : NONE BILLED, NONE RECEIVED", _GR_GREEN),
+        ],
+        "stamp": ("STAMP: 1 ITEM DELIVERED", (16, 185, 129)),
+    },
+    BLANK_SCENARIO_KEY: {
+        "file": "overlord_gr_awaiting_upload.png",
+        "title": "GOODS RECEIPT // AWAITING UPLOAD",
+        "lines": [
+            ("No goods receipt is on file for this audit.", _GR_GREY),
+            ("Upload or paste a dock photo or delivery note here,", _GR_GREY),
+            ("or pick a sample scenario above.", _GR_GREY),
+        ],
+        "stamp": ("NO RECEIPT ON FILE", (107, 114, 128)),
+    },
+}
+
+
+def _render_gr_image(spec: dict[str, Any]) -> str:
+    path = os.path.join(tempfile.gettempdir(), spec["file"])
     try:
         img = Image.new("RGB", (680, 400), (13, 15, 20))
         draw = ImageDraw.Draw(img)
         draw.rectangle([(16, 16), (664, 384)], outline=(42, 45, 55), width=2)
         draw.rectangle([(16, 16), (664, 62)], fill=(21, 24, 33), outline=(42, 45, 55), width=1)
-        draw.text((34, 32), "GOODS RECEIPT // DOCK SCAN #GR-2024-8842", fill=(243, 244, 246))
-        draw.text((34, 88), "PO REFERENCE : PO #8842", fill=(156, 163, 175))
-        draw.text((34, 118), "VENDOR       : Apex Cognitive Systems LLC", fill=(156, 163, 175))
-        draw.text((34, 148), "DELIVERED    : 1x AI Software License (Enterprise)", fill=(52, 211, 153))
-        draw.text((34, 178), "DATE / COND  : 2024-11-24 // EXCELLENT", fill=(156, 163, 175))
-        draw.text((34, 208), "SETUP FEE    : NONE LOGGED ON RECEIVING MANIFEST", fill=(252, 165, 165))
-        draw.rectangle([(34, 266), (350, 340)], outline=(16, 185, 129), width=2)
-        draw.text((54, 294), "STAMP: 1 ITEM DELIVERED", fill=(16, 185, 129))
+        draw.text((34, 32), spec["title"], fill=(243, 244, 246))
+        for i, (text, colour) in enumerate(spec["lines"]):
+            draw.text((34, 88 + 30 * i), text, fill=colour)
+        stamp_text, stamp_colour = spec["stamp"]
+        draw.rectangle([(34, 266), (350, 340)], outline=stamp_colour, width=2)
+        draw.text((54, 294), stamp_text, fill=stamp_colour)
+        bays = spec.get("bays")
+        if bays:
+            filled, total = bays
+            for n in range(total):
+                x = 372 + (n % 5) * 54
+                y = 236 + (n // 5) * 62
+                if n < filled:
+                    draw.rectangle([(x, y), (x + 42, y + 42)], fill=(30, 64, 54), outline=(16, 185, 129), width=2)
+                else:
+                    draw.rectangle([(x, y), (x + 42, y + 42)], outline=(239, 68, 68), width=2)
         img.save(path, format="PNG")
     except Exception:
         pass
     return path
 
 
-DEFAULT_GR_IMAGE_PATH = _create_default_gr_image()
-# Serve the built-in receipt straight from its path instead of Gradio's per-process cache.
-# Every process writes the same file at import, so on hosts that spread requests across
-# several copies of the app (Vercel), the image URL works whichever copy answers it.
-gr.set_static_paths([DEFAULT_GR_IMAGE_PATH])
+SCENARIO_GR_IMAGES: dict[str, str] = {name: _render_gr_image(spec) for name, spec in _GR_IMAGE_SPECS.items()}
+DEFAULT_GR_IMAGE_PATH = SCENARIO_GR_IMAGES["Scenario A: Unauthorized Setup Fee ($100 Overcharge)"]
+# Serve the built-in receipts straight from their paths instead of Gradio's per-process cache.
+# Every process writes the same files at import, so on hosts that spread requests across
+# several copies of the app (Vercel), the image URLs work whichever copy answers them.
+gr.set_static_paths(list(SCENARIO_GR_IMAGES.values()))
+
+
+def scenario_gr_image_path(scenario_name: str | None) -> str:
+    """The built-in goods-receipt scan for a scenario (the setup-fee receipt if unknown)."""
+    return SCENARIO_GR_IMAGES.get(scenario_name or "", DEFAULT_GR_IMAGE_PATH)
+
+
+def is_builtin_gr_image(path: Any) -> bool:
+    return isinstance(path, str) and os.path.basename(path) in {spec["file"] for spec in _GR_IMAGE_SPECS.values()}
 
 
 def preprocess_gr_image(img_path: str) -> tuple[str, str]:
@@ -941,13 +1020,14 @@ def po_parser_node(state: OverlordState) -> dict[str, Any]:
 def vision_agent_node(state: OverlordState) -> dict[str, Any]:
     """Node 2 (Vision Agent): Real PIL preprocessing + Gemini Vision / Chaos Mode."""
     sc = SCENARIOS.get(state.get("scenario_name", ""), SCENARIOS[DEFAULT_SCENARIO])
-    img_path = state.get("gr_image_path") or DEFAULT_GR_IMAGE_PATH
+    scenario_image = scenario_gr_image_path(state.get("scenario_name"))
+    img_path = state.get("gr_image_path") or scenario_image
     if not isinstance(img_path, str) or not os.path.exists(img_path):
-        img_path = DEFAULT_GR_IMAGE_PATH
+        img_path = scenario_image
     elif os.path.basename(img_path) == XAI_BBOX_IMAGE_NAME:
         # The image component echoes back the previous run's annotated overlay; never
         # re-inspect our own XAI output as if it were fresh dock evidence.
-        img_path = DEFAULT_GR_IMAGE_PATH
+        img_path = scenario_image
 
     b64, dim_label = preprocess_gr_image(img_path)
     img_bytes = base64.b64decode(b64) if b64 else None
@@ -3822,7 +3902,7 @@ def run_audit(
             gr.update(),
             gr.update(),
             gr.update(),
-            gr_image or DEFAULT_GR_IMAGE_PATH,
+            gr_image or scenario_gr_image_path(scenario_name),
             "",
         )
         return
@@ -3856,13 +3936,13 @@ def run_audit(
         gr.update(value="Send Dispute to Vendor"),
         build_ledger_rows_and_total(active_cid)[0],
         render_ledger_kpi_html(active_cid),
-        gr_image or DEFAULT_GR_IMAGE_PATH,
+        gr_image or scenario_gr_image_path(scenario_name),
         "",
     )
 
     initial_state: OverlordState = {
         "po_text": live_po_text,
-        "gr_image_path": gr_image or DEFAULT_GR_IMAGE_PATH,
+        "gr_image_path": gr_image or scenario_gr_image_path(scenario_name),
         "invoice_text": live_inv_text,
         "discrepancy": {},
         "dispute_email": "",
@@ -3987,7 +4067,7 @@ def run_audit(
                         else []
                     )
                     ledger_rows, _ = build_ledger_rows_and_total(active_cid)
-                    active_gr_img = gr_data.get("image_path") or gr_image or DEFAULT_GR_IMAGE_PATH
+                    active_gr_img = gr_data.get("image_path") or gr_image or scenario_gr_image_path(scenario_name)
                     variance_disp = (
                         f"+{sym}{variance:,.2f}"
                         if (flagged and variance > 0)
@@ -4079,7 +4159,7 @@ def run_audit(
             gr.update(value="Send Dispute to Vendor"),
             ledger_rows,
             render_ledger_kpi_html(active_cid),
-            gr_image or DEFAULT_GR_IMAGE_PATH,
+            gr_image or scenario_gr_image_path(scenario_name),
             "",
         )
     finally:
@@ -4921,6 +5001,80 @@ def _scenario_key_for(prefix: str) -> str:
     return next((k for k in SCENARIOS if k.startswith(prefix)), DEFAULT_SCENARIO)
 
 
+TELEMETRY_IDLE_TEXT = "TELEMETRY :: Awaiting 3-Way Match execution..."
+DISPATCH_IDLE_HTML = '<div class="ov-dispatch-idle">API DISPATCH STANDBY // Ready to execute dispute</div>'
+
+
+def render_idle_vision_badge_html(scenario_name: str | None = None) -> str:
+    """Vision badge before any audit has run: nothing has been verified yet."""
+    if not scenario_name or scenario_name == BLANK_SCENARIO_KEY:
+        return render_vision_badge_html("--", SCENARIOS[BLANK_SCENARIO_KEY]["gr_status"])
+    return render_vision_badge_html("--", "Sample receipt loaded. Run the 3-Way Match to verify it.")
+
+
+def on_scenario_change(scenario_name: str, audit_mode: str, apply_tax: bool) -> tuple[Any, ...]:
+    """Load a scenario's documents and receipt, and clear every result from the previous audit.
+
+    Without the reset, findings, the dispute email, the chat context and the metrics from the
+    last scenario stayed on screen next to the new documents, and the chat answered about the
+    old audit. Outputs follow SCENARIO_CHANGE_OUTPUTS in the UI wiring.
+    """
+    sc = SCENARIOS.get(scenario_name, SCENARIOS[DEFAULT_SCENARIO])
+    return (
+        sc["po_text"],
+        sc["inv_text"],
+        render_po_html_from_text(sc["po_text"], highlight=False),
+        render_invoice_html_from_text(sc["inv_text"], audit_mode, apply_tax=apply_tax, flagged=False),
+        scenario_gr_image_path(scenario_name),  # also drops any XAI overlay from the last run
+        render_metrics_bar_html(),
+        render_findings_html("idle"),
+        "",  # hot-swap alert
+        "",  # dispute email
+        render_idle_vision_badge_html(scenario_name),
+        TELEMETRY_IDLE_TEXT,
+        [],  # auditor chat
+        DISPATCH_IDLE_HTML,
+        {"executed": False},  # audit context the chat answers from
+    )
+
+
+SCENARIO_CHANGE_OUTPUT_COUNT = 14
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+# On serverless hosts (Vercel) a queued Gradio event is a join request plus a separate result
+# stream, and the two can reach different copies of the app, so the audit never finishes in the
+# browser. There every long-running handler runs unqueued: one request, one answer. Streaming
+# generators are run to the end and only their last update is sent. Elsewhere the queue and its
+# live step-by-step updates stay as they were.
+SERVERLESS = bool(os.environ.get("VERCEL")) or _env_flag("OVERLORD_SERVERLESS")
+
+
+def _final_update_only(handler: Any) -> Any:
+    """Wrap a streaming handler so it returns only its final update."""
+
+    def run_to_end(*args: Any) -> Any:
+        last = None
+        for update in handler(*args):
+            last = update
+        return last
+
+    run_to_end.__name__ = getattr(handler, "__name__", "handler")
+    run_to_end.__doc__ = handler.__doc__
+    return run_to_end
+
+
+def heavy_event(handler: Any, *, serverless: bool | None = None, **queued_kwargs: Any) -> dict[str, Any]:
+    """Event kwargs for a long-running handler: queued locally, one plain request when serverless."""
+    if SERVERLESS if serverless is None else serverless:
+        fn = _final_update_only(handler) if inspect.isgeneratorfunction(handler) else handler
+        return {"fn": fn, "queue": False}
+    return {"fn": handler, **queued_kwargs}
+
+
 def _enter_console_with_scenario(prefix: str) -> tuple[Any, Any, Any]:
     """Homepage sample loader: open the console with one built-in scenario selected.
 
@@ -5082,8 +5236,8 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
 
                 with gr.Column(scale=1, elem_classes=["overlord-panel-col"]):
                     gr.HTML('<div class="ov-doc-header ov-doc-header--standalone"><span class="ov-doc-title">02 / GOODS RECEIPT</span><span class="ov-pill ov-pill--ok">GEMINI VISION</span></div>')
-                    gr_image = gr.Image(value=DEFAULT_GR_IMAGE_PATH, label="02 / GOODS RECEIPT", show_label=False, sources=["upload", "clipboard"], type="filepath", height=225, buttons=["fullscreen"], elem_classes=["ov-gr-image"])
-                    vision_badge_html = gr.HTML(value=render_vision_badge_html())
+                    gr_image = gr.Image(value=scenario_gr_image_path(BLANK_SCENARIO_KEY), label="02 / GOODS RECEIPT", show_label=False, sources=["upload", "clipboard"], type="filepath", height=225, buttons=["fullscreen"], elem_classes=["ov-gr-image"])
+                    vision_badge_html = gr.HTML(value=render_idle_vision_badge_html(BLANK_SCENARIO_KEY))
 
                 with gr.Column(scale=1, elem_classes=["overlord-panel-col"]):
                     with gr.Tabs():
@@ -5104,7 +5258,7 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                         with gr.Column(scale=1, elem_classes=["overlord-panel-col"]):
                             gr.HTML(render_agent_framework_html())
                             gr.HTML('<div class="ov-section-label">LangGraph Telemetry Stream</div>')
-                            telemetry_log = gr.Textbox(show_label=False, value="TELEMETRY :: Awaiting 3-Way Match execution...", lines=8, max_lines=10, interactive=False, autoscroll=True, elem_classes=["ov-telemetry-box"])
+                            telemetry_log = gr.Textbox(show_label=False, value=TELEMETRY_IDLE_TEXT, lines=8, max_lines=10, interactive=False, autoscroll=True, elem_classes=["ov-telemetry-box"])
                             gr.HTML('<div class="ov-section-label" style="margin-top:4px;">Explainable AI // Chat with the Auditor</div>')
                             auditor_chat = gr.Chatbot(value=[], show_label=False, height=205, autoscroll=True, placeholder="Ask about the PO, Invoice, or GR (e.g. 'What is the invoice about?')", elem_classes=["ov-chatbot"])
                             with gr.Row():
@@ -5125,7 +5279,7 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                             with gr.Row():
                                 send_dispute_btn = gr.Button("Send Dispute to Vendor", elem_classes=["ov-send-btn"], scale=1)
                                 proceed_pay_btn = gr.Button("Proceed to Payment", elem_classes=["ov-quick-btn"], scale=1)
-                            dispatch_banner_html = gr.HTML(value='<div class="ov-dispatch-idle">API DISPATCH STANDBY // Ready to execute dispute</div>')
+                            dispatch_banner_html = gr.HTML(value=DISPATCH_IDLE_HTML)
 
                             # UPI settlement preview (revealed on "Proceed to Payment").
                             # Payee comes from OVERLORD_UPI_ID so no personal handle ships in source.
@@ -5483,16 +5637,6 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                         gr.HTML(value=render_positioning_panel_html())
 
     # Event Wiring
-    def _on_scenario_change(s: str, m: str, tax: bool):
-        sc = SCENARIOS.get(s, SCENARIOS[DEFAULT_SCENARIO])
-        return (
-            sc["po_text"],
-            sc["inv_text"],
-            render_po_html_from_text(sc["po_text"], highlight=False),
-            render_invoice_html_from_text(sc["inv_text"], m, apply_tax=tax, flagged=False),
-            DEFAULT_GR_IMAGE_PATH,  # drop any XAI overlay left from the previous scenario
-        )
-
     def _on_po_upload(file_path: str | None):
         # A failed/empty extraction must stay blank, never silently become the demo PO.
         try:
@@ -5560,10 +5704,16 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
     # These quick, stateless handlers skip Gradio's queue. A queued event is a join request plus
     # a separate result stream, and on Vercel those can reach different copies of the app, so the
     # result never arrives. Unqueued, each is one request that gets its answer back directly.
+    scenario_change_outputs = [
+        po_text_box, inv_text_box, po_html, invoice_html, gr_image,
+        metrics_bar_html, audit_findings_html, hot_swap_alert_html, dispute_email, vision_badge_html,
+        telemetry_log, auditor_chat, dispatch_banner_html, audit_context_state,
+    ]
+    assert len(scenario_change_outputs) == SCENARIO_CHANGE_OUTPUT_COUNT
     scenario_selector.change(
-        fn=_on_scenario_change,
+        fn=on_scenario_change,
         inputs=[scenario_selector, audit_mode, apply_tax_toggle],
-        outputs=[po_text_box, inv_text_box, po_html, invoice_html, gr_image],
+        outputs=scenario_change_outputs,
         queue=False,
     )
     po_upload.change(fn=_on_po_upload, inputs=[po_upload], outputs=[po_text_box, po_html], queue=False)
@@ -5617,7 +5767,7 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         queue=False,
     )
     batch_run_btn.click(
-        fn=handle_run_batch_audit,
+        **heavy_event(handle_run_batch_audit),
         inputs=[
             batch_po_files, batch_inv_files, client_selector, batch_audit_mode,
             batch_apply_tax, chaos_mode, llm_engine_selector,
@@ -5635,7 +5785,7 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         queue=False,
     )
     scan_inbox_btn.click(
-        fn=handle_scan_client_inbox,
+        **heavy_event(handle_scan_client_inbox),
         inputs=[
             client_selector, watcher_source_type, watcher_path_or_id, watcher_gmail_filter,
             batch_audit_mode, batch_apply_tax, chaos_mode, llm_engine_selector,
@@ -5654,11 +5804,10 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
     )
 
     run_btn.click(
-        fn=run_audit,
+        **heavy_event(run_audit, concurrency_limit=1),
         inputs=audit_inputs,
         outputs=audit_outputs,
         show_progress="hidden",
-        concurrency_limit=1,
     ).then(
         fn=render_storage_status_html,
         inputs=None,
@@ -5671,11 +5820,10 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         queue=False,
     )
     hot_swap_btn.click(
-        fn=run_audit,
+        **heavy_event(run_audit, concurrency_limit=1),
         inputs=audit_inputs,
         outputs=audit_outputs,
         show_progress="hidden",
-        concurrency_limit=1,
     ).then(
         fn=render_storage_status_html,
         inputs=None,
@@ -5689,11 +5837,10 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         queue=False,
     )
     btn_add_reaudit.click(
-        fn=add_rule_and_reaudit,
+        **heavy_event(add_rule_and_reaudit, concurrency_limit=1),
         inputs=[r_name, r_field, r_op, r_val, r_sev, r_act, *audit_inputs],
         outputs=[policy_editor, policy_status, *audit_outputs],
         show_progress="hidden",
-        concurrency_limit=1,
     ).then(
         fn=lambda cid: (render_storage_status_html(), render_batch_client_banner_html(cid)),
         inputs=[client_selector],
@@ -5701,11 +5848,10 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         queue=False,
     )
     btn_hotswap_reaudit.click(
-        fn=hotswap_config_and_reaudit,
+        **heavy_event(hotswap_config_and_reaudit, concurrency_limit=1),
         inputs=[policy_editor, policy_file_upload, *audit_inputs],
         outputs=[policy_editor, policy_status, *audit_outputs],
         show_progress="hidden",
-        concurrency_limit=1,
     ).then(
         fn=lambda cid: (render_storage_status_html(), render_batch_client_banner_html(cid)),
         inputs=[client_selector],
@@ -5713,11 +5859,10 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         queue=False,
     )
     btn_reset_policies.click(
-        fn=reset_policies_and_reaudit,
+        **heavy_event(reset_policies_and_reaudit, concurrency_limit=1),
         inputs=audit_inputs,
         outputs=[policy_editor, policy_status, *audit_outputs],
         show_progress="hidden",
-        concurrency_limit=1,
     ).then(
         fn=lambda cid: (render_storage_status_html(), render_batch_client_banner_html(cid)),
         inputs=[client_selector],
@@ -5748,11 +5893,10 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         queue=False,
     )
     improvement_apply_btn.click(
-        fn=apply_approved_improvement_draft,
+        **heavy_event(apply_approved_improvement_draft, concurrency_limit=1),
         inputs=[policy_editor, *audit_inputs],
         outputs=[policy_editor, policy_status, *audit_outputs],
         show_progress="hidden",
-        concurrency_limit=1,
     ).then(
         fn=lambda cid: (render_storage_status_html(), render_batch_client_banner_html(cid)),
         inputs=[client_selector],

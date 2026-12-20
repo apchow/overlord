@@ -149,6 +149,7 @@ Create `.env` from `.env.example` (`.env` is gitignored so keys are never commit
 | `OVERLORD_LOCAL_MODEL` | `qwen2.5:5b` | Preferred local Ollama model (`qwen3:4b`, `qwen2.5:3b`, `olmoe:1b-7b` fallbacks supported). |
 | `OVERLORD_DB_PATH` | `workspace/overlord.sqlite3` | Local SQLite path used by the multi-client `storage.py` layer (separate from the legacy `overlord_db.py` ledger). |
 | `OVERLORD_POLICIES_FILE` | `policies.json` | Path to the active hot-swappable policy ruleset. |
+| `OVERLORD_SERVERLESS` | *(off; on automatically when `VERCEL` is set)* | Runs audits, re-audits and batch runs as one plain request each instead of through Gradio's queue. Use it on any host that spreads requests across several copies of the app. The audit then appears when it finishes instead of step by step. |
 | `OVERLORD_DRIVE_FOLDER_ID` / `GOOGLE_DRIVE_ACCESS_TOKEN` / `GOOGLE_DRIVE_API_KEY` | *(empty)* | Optional Google Drive folder polling for the Inbox Watcher. |
 | `GMAIL_IMAP_HOST` / `GMAIL_ADDRESS` / `GMAIL_APP_PASSWORD` | *(empty)* | Optional Gmail IMAP polling for the Inbox Watcher (use an app password, never your real password). |
 
@@ -216,6 +217,12 @@ Overlord persists audit runs, rule violations, policy revisions, human reviewer 
 ## Sample scenarios, review queue, login, backups
 
 - Homepage **Try Scenario A/B/C** buttons open the console with sample data.
+- Each scenario has its own goods-receipt scan (blank mode shows an "awaiting upload" card), and switching scenarios clears the previous audit's findings, dispute email, chat and metrics.
 - **Review Queue** tab: approve/reject held invoices; decisions feed the improvement agent.
 - Optional login: set `OVERLORD_AUTH_USERS` (see `.env.example`).
 - `python backup.py --dest backups` for a SQLite backup; `OVERLORD_LOG_LEVEL` controls JSON logs.
+
+## Deploying on Vercel
+
+`api/index.py` mounts the app on FastAPI for Vercel's Python runtime; `vercel.json` gives each request up to 60 seconds. Vercel can send the two halves of a queued Gradio event (the join request and the result stream) to different copies of the app, so on Vercel every long-running handler runs unqueued: the audit, the policy re-audits and the batch runs each go out as one request and come back with the final result. Quick handlers such as scenario changes were already unqueued. Data in `/tmp` does not survive a cold start; set `DATABASE_URL` to a hosted Postgres to keep it.
+

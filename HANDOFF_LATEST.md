@@ -1,4 +1,4 @@
-# Project Overlord — Latest Handoff (updated 2026-12-04)
+# Project Overlord — Latest Handoff (updated 2026-12-20)
 
 Canonical folder: `C:\Users\Lenovo\Desktop\folderAp\ZeroTouch-AP-Auditor`
 (Full history is in `handoff.md`; section 14 covers the previous build pass.)
@@ -9,6 +9,17 @@ Canonical folder: `C:\Users\Lenovo\Desktop\folderAp\ZeroTouch-AP-Auditor`
 - `python app.py` serves the homepage at http://127.0.0.1:7860 (verified with `curl`: HTTP 200,
   "Launch Audit Console" present).
 - Nothing is committed to git. Review with `git status` / `git diff`, then commit when ready.
+
+## 2026-12-20 pass — scenarios and Vercel audits
+| Area | Fix | Where |
+|---|---|---|
+| Same receipt for every scenario | Each sample scenario renders its own goods-receipt scan (B shows 8 of 10 bays filled, C a clean delivery note), blank mode shows an "awaiting upload" card, and the Vision node falls back to the current scenario's receipt instead of always the setup-fee one. | `app.py` (`_GR_IMAGE_SPECS`, `scenario_gr_image_path`, `vision_agent_node`) |
+| Stale results after switching | Changing scenario now also clears findings, metrics, hot-swap alert, dispute email, Vision badge, telemetry, chat and the audit context the chat answers from. | `app.py` (`on_scenario_change`) |
+| Audit relied on Gradio's queue on Vercel | On Vercel (or with `OVERLORD_SERVERLESS=1`) the audit, policy re-audits, improvement apply and batch/inbox runs are unqueued; streaming handlers run to the end and send only the final update. Local runs keep the live queue. | `app.py` (`heavy_event`) |
+| Dependencies | `gradio` 6.32.0 → 6.34.0, `langgraph` 1.2.24 → 1.2.25 (1.3 needs Python 3.11+, and CI still covers 3.10). `pymupdf` stays below 2 for the Vercel size limit. | `requirements.txt`, `pyproject.toml` |
+| Tests | `tests/test_scenarios_serverless.py` (6 tests) covers all three fixes, including a build with `OVERLORD_SERVERLESS=1`. | `tests/` |
+
+Still to check on the live site after deploy: pick each scenario, run the audit, and confirm the receipt and results change with it.
 
 ## 2026-12-04 build pass — what changed
 | Area | Fix | Where |
