@@ -52,7 +52,8 @@ client's currency.
 ## Open questions for Apoorv
 
 1. Score weights in `risk_scorer.py` are a first guess (see the table in that file). Should a
-   CRITICAL policy rule alone always force CRITICAL? It does today.
+   CRITICAL policy rule or a CRITICAL finding (today only `DUPLICATE_INVOICE`) alone always
+   force the CRITICAL band? It does today.
 2. Should `DUPLICATE_INVOICE` match on vendor GSTIN + invoice number only, or also on
    vendor + amount + date when the invoice number differs? Today it does both, and the second
    one is reported as a possible duplicate with a lower weight.
