@@ -4715,6 +4715,13 @@ def _render_batch_kpi_html(batch_result: dict[str, Any] | None) -> str:
     )
 
 
+def _with_intake_notes(batch_result: dict[str, Any]) -> str:
+    """Brief preview, followed by the files a batch left out (System #4 step 8a)."""
+    preview = batch_result.get("brief_preview_md", "")
+    skipped = batch_runner.render_intake_skipped_md(batch_result)
+    return f"{preview}\n\n{skipped}" if skipped else preview
+
+
 def handle_run_batch_audit(
     po_files: Any,
     inv_files: Any,
@@ -4761,7 +4768,7 @@ def handle_run_batch_audit(
             result,
             _render_batch_kpi_html(result),
             result.get("table_rows", []),
-            result.get("brief_preview_md", ""),
+            _with_intake_notes(result),
             rows,
             render_ledger_kpi_html(cid),
             render_storage_status_html(),
@@ -4870,7 +4877,7 @@ def handle_scan_client_inbox(
             batch_result,
             _render_batch_kpi_html(batch_result),
             batch_result.get("table_rows", []),
-            batch_result.get("brief_preview_md", ""),
+            _with_intake_notes(batch_result),
             rows,
             render_ledger_kpi_html(cid),
             render_storage_status_html(),

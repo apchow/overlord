@@ -8,6 +8,7 @@ one consolidated Executive Boardroom Brief (PDF / CSV / Markdown).
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import tempfile
 import zipfile
@@ -39,6 +40,20 @@ class BatchDocument:
     kind: str  # "po" | "invoice" | "unknown"
     po_key: str
     norm_stem: str
+    sha256: str = ""
+    source_path: str = ""  # the uploaded file; for a ZIP member, the ZIP itself
+    archive_member: str = ""  # path inside the ZIP, empty for a loose file
+
+
+# System #4 step 8a: ZIP intake limits. Named so they can be changed in one place.
+# A member over a limit is skipped and listed in ``batch_result["intake_skipped"]``
+# instead of being extracted, so one bad file can't fill the disk or stall a batch.
+ZIP_MAX_MEMBERS = 500
+ZIP_MAX_MEMBER_BYTES = 25 * 1024 * 1024
+ZIP_MAX_TOTAL_BYTES = 250 * 1024 * 1024
+# macOS adds ``__MACOSX/`` and ``._name`` copies to ZIPs it makes; they end in .pdf but
+# hold no document. True skips them (and other hidden files) with a note.
+ZIP_SKIP_OS_JUNK = True
 
 
 def _canonical_po_key(raw: str) -> str:
@@ -97,59 +112,149 @@ def _coerce_file_paths(raw_files: Any) -> list[Path]:
 _SUPPORTED_DOC_EXTS = {".pdf", ".txt", ".png", ".jpg", ".jpeg", ".webp"}
 
 
+def _is_os_junk(rel: Path) -> bool:
+    return "__MACOSX" in rel.parts or rel.name.startswith(".") or rel.name.lower() == "thumbs.db"
+
+
+def _make_doc(
+    name: str,
+    data_path: Path,
+    default_kind: str,
+    extractor: Any,
+    *,
+    sha256: str,
+    source_path: str,
+    archive_member: str = "",
+) -> BatchDocument:
+    text = extractor(str(data_path))
+    kind = (
+        default_kind
+        if default_kind in {"po", "invoice"}
+        else _classify_text_kind(name, text, default_kind="unknown")
+    )
+    return BatchDocument(
+        filename=name,
+        text=text,
+        kind=kind,
+        po_key=_extract_po_key(name, text),
+        norm_stem=_normalized_stem(name),
+        sha256=sha256,
+        source_path=source_path,
+        archive_member=archive_member,
+    )
+
+
+def _read_member_capped(zf: zipfile.ZipFile, info: zipfile.ZipInfo, cap: int) -> bytes | None:
+    """Read a ZIP member, giving up past ``cap`` bytes even if its header lied about the size."""
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                return None
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _expand_uploads_to_docs(
     raw_files: Any,
     default_kind: str,
     extractor: Any,
     temp_root: Path,
+    skipped: list[dict[str, str]] | None = None,
 ) -> list[BatchDocument]:
+    """Load uploaded files and ZIP bundles into documents.
+
+    ``skipped``, when given, collects ``{"file", "reason"}`` for every file left out,
+    so the caller can show the reviewer what was not audited.
+    """
+    notes: list[dict[str, str]] = skipped if skipped is not None else []
     docs: list[BatchDocument] = []
     for path in _coerce_file_paths(raw_files):
         ext = path.suffix.lower()
         if ext == ".zip":
-            with zipfile.ZipFile(path, "r") as zf:
-                for info in sorted(zf.infolist(), key=lambda i: i.filename.lower()):
-                    if info.is_dir():
-                        continue
+            try:
+                zf = zipfile.ZipFile(path, "r")
+            except zipfile.BadZipFile:
+                notes.append({"file": path.name, "reason": "not a readable ZIP file"})
+                continue
+            with zf:
+                members = sorted(
+                    (i for i in zf.infolist() if not i.is_dir()), key=lambda i: i.filename.lower()
+                )
+                total_bytes = 0
+                for count, info in enumerate(members):
+                    label = f"{path.name}/{info.filename}"
+                    if count >= ZIP_MAX_MEMBERS:
+                        notes.append({
+                            "file": path.name,
+                            "reason": f"{len(members) - count} more file(s) past the {ZIP_MAX_MEMBERS}-file limit",
+                        })
+                        break
                     rel = Path(info.filename)
                     if rel.is_absolute() or ".." in rel.parts:
+                        notes.append({"file": label, "reason": "unsafe path inside the ZIP"})
+                        continue
+                    if ZIP_SKIP_OS_JUNK and _is_os_junk(rel):
+                        continue
+                    if rel.suffix.lower() == ".zip":
+                        notes.append({"file": label, "reason": "ZIP inside a ZIP is not opened"})
                         continue
                     if rel.suffix.lower() not in _SUPPORTED_DOC_EXTS:
+                        notes.append({"file": label, "reason": f"unsupported type {rel.suffix or '(none)'}"})
                         continue
+                    if info.file_size > ZIP_MAX_MEMBER_BYTES:
+                        notes.append({"file": label, "reason": "larger than the per-file limit"})
+                        continue
+                    if total_bytes + info.file_size > ZIP_MAX_TOTAL_BYTES:
+                        notes.append({"file": label, "reason": "ZIP's total size limit reached"})
+                        continue
+                    data = _read_member_capped(zf, info, ZIP_MAX_MEMBER_BYTES)
+                    if data is None:
+                        notes.append({"file": label, "reason": "larger than the per-file limit"})
+                        continue
+                    total_bytes += len(data)
                     target = temp_root / f"{len(docs)}_{rel.name}"
-                    target.write_bytes(zf.read(info.filename))
-                    text = extractor(str(target))
-                    kind = (
-                        default_kind
-                        if default_kind in {"po", "invoice"}
-                        else _classify_text_kind(rel.name, text, default_kind="unknown")
-                    )
+                    target.write_bytes(data)
                     docs.append(
-                        BatchDocument(
-                            filename=rel.name,
-                            text=text,
-                            kind=kind,
-                            po_key=_extract_po_key(rel.name, text),
-                            norm_stem=_normalized_stem(rel.name),
+                        _make_doc(
+                            rel.name,
+                            target,
+                            default_kind,
+                            extractor,
+                            sha256=hashlib.sha256(data).hexdigest(),
+                            source_path=str(path),
+                            archive_member=info.filename,
                         )
                     )
         elif ext in _SUPPORTED_DOC_EXTS:
-            text = extractor(str(path))
-            kind = (
-                default_kind
-                if default_kind in {"po", "invoice"}
-                else _classify_text_kind(path.name, text, default_kind="unknown")
-            )
             docs.append(
-                BatchDocument(
-                    filename=path.name,
-                    text=text,
-                    kind=kind,
-                    po_key=_extract_po_key(path.name, text),
-                    norm_stem=_normalized_stem(path.name),
+                _make_doc(
+                    path.name,
+                    path,
+                    default_kind,
+                    extractor,
+                    sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                    source_path=str(path),
                 )
             )
+        else:
+            notes.append({"file": path.name, "reason": f"unsupported type {ext or '(none)'}"})
     return docs
+
+
+def render_intake_skipped_md(batch_result: dict[str, Any] | None) -> str:
+    """Markdown list of files left out of a batch, or "" when nothing was skipped."""
+    notes = (batch_result or {}).get("intake_skipped") or []
+    if not notes:
+        return ""
+    lines = [f"**Not audited ({len(notes)} file(s)):**"]
+    lines += [f"- `{n.get('file', '')}`: {n.get('reason', '')}" for n in notes]
+    return "\n".join(lines)
 
 
 def pair_po_and_invoice_docs(
@@ -338,17 +443,20 @@ def run_batch_audit(
     with tempfile.TemporaryDirectory(prefix="overlord_batch_") as tmp_dir:
         tmp_path = Path(tmp_dir)
         po_has_separate_invs = bool(_coerce_file_paths(inv_files))
+        intake_skipped: list[dict[str, str]] = []
         po_raw_docs = _expand_uploads_to_docs(
             po_files,
             default_kind="po" if po_has_separate_invs else "unknown",
             extractor=app.extract_uploaded_document_text,
             temp_root=tmp_path,
+            skipped=intake_skipped,
         )
         inv_raw_docs = _expand_uploads_to_docs(
             inv_files,
             default_kind="invoice",
             extractor=app.extract_uploaded_document_text,
             temp_root=tmp_path,
+            skipped=intake_skipped,
         )
 
     if not inv_raw_docs:
@@ -528,6 +636,7 @@ def run_batch_audit(
         "audit_mode": audit_mode,
         "summary_rows": summary_rows,
         "table_rows": table_rows,
+        "intake_skipped": intake_skipped,
         "pair_contexts": pair_contexts,
         "kpis": {
             "total_pairs_audited": total_pairs,
