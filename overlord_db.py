@@ -449,8 +449,13 @@ def record_review_decision_event(
     note: str = "",
     risk_score: int | None = None,
     risk_band: str = "",
+    edits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Append one REVIEW_DECISION event for an approve/reject in the review queue."""
+    """Append one REVIEW_DECISION event for an approve/reject in the review queue.
+
+    ``edits`` (Edit & Approve) is added to the payload only when present, so a plain
+    approve or reject is chained exactly as before.
+    """
     normalized = str(decision or "").strip().lower()
     if normalized not in {"approved", "rejected"}:
         raise ValueError("decision must be 'approved' or 'rejected'")
@@ -465,6 +470,8 @@ def record_review_decision_event(
             "note": str(note or "")[:1000], "risk_score": risk_score, "risk_band": str(risk_band or ""),
             "timestamp": created.isoformat(),
         }
+        if edits:
+            payload["edits"] = edits
         entry_hash = _append_compliance_event(session, "REVIEW_DECISION", linked, dict(payload), created)
     return {**payload, "entry_hash": entry_hash}
 

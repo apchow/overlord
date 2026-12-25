@@ -157,6 +157,12 @@ def init_db(db_path: str | Path | None = None) -> Path:
         ):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE audit_runs ADD COLUMN {col_name} {col_def}")
+        # System #4 step 9a: fields a reviewer corrected with Edit & Approve, as JSON.
+        decision_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(review_decisions)").fetchall()
+        }
+        if "edits_json" not in decision_cols:
+            conn.execute("ALTER TABLE review_decisions ADD COLUMN edits_json TEXT DEFAULT ''")
         now = _utc_now()
         conn.execute(
             """
@@ -674,8 +680,14 @@ def record_review_decision(
     note: str = "",
     reviewer: str = "",
     db_path: str | Path | None = None,
+    edits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Approve (release payment) or reject (keep the hold) a held run of this client."""
+    """Approve (release payment) or reject (keep the hold) a held run of this client.
+
+    ``edits`` (System #4 Edit & Approve) is ``{field: {"from": old, "to": new}}`` for the
+    fields the reviewer corrected. It is stored with the decision; the audit run itself is
+    left as it was recorded.
+    """
     verdict = str(decision or "").strip().lower()
     if verdict not in REVIEW_DECISIONS:
         raise ValueError(f"decision must be one of: {', '.join(REVIEW_DECISIONS)}")
@@ -689,10 +701,13 @@ def record_review_decision(
         if run is None:
             raise ValueError(f"Run {run_id} does not exist for client {cid!r}.")
         decided_at = _utc_now()
+        clean_edits = edits if isinstance(edits, dict) and edits else {}
+        edits_json = json.dumps(clean_edits, ensure_ascii=False, default=str) if clean_edits else ""
         cur = conn.execute(
-            "INSERT INTO review_decisions (client_id, audit_run_id, decision, note, reviewer, decided_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (cid, int(run_id), verdict, str(note or "")[:1000], str(reviewer or "")[:120], decided_at),
+            "INSERT INTO review_decisions "
+            "(client_id, audit_run_id, decision, note, reviewer, decided_at, edits_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (cid, int(run_id), verdict, str(note or "")[:1000], str(reviewer or "")[:120], decided_at, edits_json),
         )
     try:
         violations = json.loads(run["violations_json"] or "[]")
@@ -710,4 +725,38 @@ def record_review_decision(
         "violations": violations,
         "risk_score": run["risk_score"],
         "risk_band": run["risk_band"] or "",
+        "edits": clean_edits,
     }
+
+
+def get_audit_run(
+    client_id: str,
+    run_id: int,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """One audit run of this client, shaped like a ``get_client_ledger`` row, or None."""
+    init_db(db_path)
+    cid = normalize_client_id(client_id)
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT id, client_id, timestamp, po_id, invoice_id, vendor, audit_mode,
+                   po_authorized, invoice_billed, variance, recovered, status, violations_json,
+                   vendor_gstin, hsn_codes, cgst, sgst, igst,
+                   invoice_date, risk_score, risk_band, risk_json, audit_uid
+            FROM audit_runs WHERE client_id = ? AND id = ?
+            """,
+            (cid, int(run_id)),
+        ).fetchone()
+    if row is None:
+        return None
+    item = dict(row)
+    try:
+        item["violations"] = json.loads(item.pop("violations_json") or "[]")
+    except Exception:
+        item["violations"] = []
+    try:
+        item["risk"] = json.loads(item.pop("risk_json") or "{}")
+    except Exception:
+        item["risk"] = {}
+    return item
