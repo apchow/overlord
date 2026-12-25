@@ -445,7 +445,7 @@ def get_client_ledger(
             SELECT id, client_id, timestamp, po_id, invoice_id, vendor, audit_mode,
                    po_authorized, invoice_billed, variance, recovered, status, violations_json,
                    vendor_gstin, hsn_codes, cgst, sgst, igst,
-                   invoice_date, risk_score, risk_band, risk_json
+                   invoice_date, risk_score, risk_band, risk_json, audit_uid
             FROM audit_runs
             WHERE client_id = ?
             ORDER BY id DESC
