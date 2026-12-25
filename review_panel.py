@@ -10,12 +10,20 @@ from these functions only when ``OVERLORD_REVIEW_SPLIT_SCREEN=1``.
 """
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 from html import escape
+from pathlib import Path
 from typing import Any
 
 import auto_rename
 import gst_validator
+
+# Off by default: the Review Queue tab stays as it is on main, and no source copies are kept.
+REVIEW_SPLIT_SCREEN = os.getenv("OVERLORD_REVIEW_SPLIT_SCREEN", "0").strip() == "1"
+
+_SOURCE_EXTS = {".pdf", ".txt", ".png", ".jpg", ".jpeg", ".webp"}
 
 EDITABLE_FIELDS: tuple[str, ...] = ("vendor_gstin", "invoice_date", "hsn_codes", "cgst", "sgst", "igst")
 FIELD_LABELS: dict[str, str] = {
@@ -181,3 +189,29 @@ def bulk_approvable_ids(queue_items: list[dict[str, Any]]) -> list[int]:
         if band in BULK_APPROVE_BANDS:
             ids.append(int(item["id"]))
     return ids
+
+
+def review_sources_root() -> Path:
+    base = os.environ.get("OVERLORD_WORKSPACE_DIR") or str(Path(__file__).resolve().parent / "workspace")
+    return Path(base) / "review_sources"
+
+
+def keep_source_copy(
+    client_id: str,
+    data: bytes,
+    ext: str,
+    root: str | Path | None = None,
+) -> tuple[str, str]:
+    """Save the document a reviewer will look at, named by its SHA-256. Returns ``(path, sha256)``.
+
+    The same bytes are stored once per client. ``client_id`` should already be normalized.
+    """
+    sha = hashlib.sha256(data).hexdigest()
+    suffix = ext.lower() if ext.lower() in _SOURCE_EXTS else ".bin"
+    safe_cid = re.sub(r"[^A-Za-z0-9_-]+", "_", str(client_id or "default")) or "default"
+    folder = (Path(root) if root else review_sources_root()) / safe_cid
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"{sha[:32]}{suffix}"
+    if not target.exists():
+        target.write_bytes(data)
+    return str(target), sha

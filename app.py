@@ -52,6 +52,7 @@ import batch_runner
 import inbox_watcher
 import overlord_db
 import policy_engine
+import review_panel
 import storage
 import structured_parser
 from executive_brief import export_batch_executive_brief, export_executive_brief
@@ -798,6 +799,30 @@ class _OptionalOverlordState(TypedDict, total=False):
     client_id: str
     db_path: str
     persist_to_global_ledger: bool
+    # System #4 step 9b: a kept copy of the uploaded invoice, set by the batch runner.
+    source_invoice_file: str
+    source_invoice_sha256: str
+
+
+def _review_source_for_state(state: dict[str, Any], client_id: str) -> tuple[str, str]:
+    """The document the split-screen reviewer will see for this run (System #4 step 9b).
+
+    Off by default. With OVERLORD_REVIEW_SPLIT_SCREEN=1, the batch runner's kept copy of the
+    uploaded file is used; otherwise the invoice text is kept as a .txt copy.
+    """
+    if not review_panel.REVIEW_SPLIT_SCREEN:
+        return "", ""
+    kept = str(state.get("source_invoice_file") or "")
+    if kept:
+        return kept, str(state.get("source_invoice_sha256") or "")
+    text = str(state.get("invoice_text") or "")
+    if not text.strip():
+        return "", ""
+    try:
+        return review_panel.keep_source_copy(client_id, text.encode("utf-8"), ".txt")
+    except OSError as exc:
+        print(f"[OVERLORD REVIEW] Source copy not kept: {type(exc).__name__}")
+        return "", ""
 
 
 class OverlordState(_OptionalOverlordState):
@@ -1385,6 +1410,7 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
     discrepancy["matcher_flags"] = assessment["matcher_flags"]
     discrepancy["risk"] = assessment["risk"]
     tax_split = inv_data.get("tax_split") if isinstance(inv_data.get("tax_split"), dict) else {}
+    source_file, source_sha = _review_source_for_state(state, active_cid)
 
     stored_run: dict[str, Any] = {}
     try:
@@ -1410,6 +1436,8 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
                 "igst": tax_split.get("igst", 0.0),
                 "invoice_date": inv_data.get("invoice_date") or "",
                 "risk": assessment["risk"],
+                "source_file": source_file,
+                "source_sha256": source_sha,
             },
             db_path=scoped_db_path,
         )

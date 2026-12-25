@@ -154,6 +154,9 @@ def init_db(db_path: str | Path | None = None) -> Path:
             ("risk_score", "INTEGER"),
             ("risk_band", "TEXT DEFAULT ''"),
             ("risk_json", "TEXT DEFAULT ''"),
+            # System #4 step 9b: the kept copy of the invoice the reviewer sees (split screen only).
+            ("source_file", "TEXT DEFAULT ''"),
+            ("source_sha256", "TEXT DEFAULT ''"),
         ):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE audit_runs ADD COLUMN {col_name} {col_def}")
@@ -366,6 +369,8 @@ def insert_audit_run(
     risk_score = int(risk["score"]) if isinstance(risk.get("score"), (int, float)) else None
     risk_band = str(risk.get("band") or "")
     risk_json = json.dumps(risk, ensure_ascii=False, default=str) if risk else ""
+    source_file = str(record.get("source_file") or "")
+    source_sha256 = str(record.get("source_sha256") or "")
 
     with _connect(db_path) as conn:
         conn.execute(
@@ -381,8 +386,8 @@ def insert_audit_run(
                 client_id, timestamp, po_id, invoice_id, vendor, audit_mode,
                 po_authorized, invoice_billed, variance, recovered, status, violations_json,
                 vendor_gstin, hsn_codes, cgst, sgst, igst,
-                invoice_date, risk_score, risk_band, risk_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                invoice_date, risk_score, risk_band, risk_json, source_file, source_sha256
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cid,
@@ -406,6 +411,8 @@ def insert_audit_run(
                 risk_score,
                 risk_band,
                 risk_json,
+                source_file,
+                source_sha256,
             ),
         )
         run_id = cur.lastrowid
@@ -433,6 +440,8 @@ def insert_audit_run(
         "risk_score": risk_score,
         "risk_band": risk_band,
         "risk": risk,
+        "source_file": source_file,
+        "source_sha256": source_sha256,
     }
 
 
@@ -451,7 +460,8 @@ def get_client_ledger(
             SELECT id, client_id, timestamp, po_id, invoice_id, vendor, audit_mode,
                    po_authorized, invoice_billed, variance, recovered, status, violations_json,
                    vendor_gstin, hsn_codes, cgst, sgst, igst,
-                   invoice_date, risk_score, risk_band, risk_json, audit_uid
+                   invoice_date, risk_score, risk_band, risk_json, audit_uid,
+                   source_file, source_sha256
             FROM audit_runs
             WHERE client_id = ?
             ORDER BY id DESC
@@ -743,7 +753,8 @@ def get_audit_run(
             SELECT id, client_id, timestamp, po_id, invoice_id, vendor, audit_mode,
                    po_authorized, invoice_billed, variance, recovered, status, violations_json,
                    vendor_gstin, hsn_codes, cgst, sgst, igst,
-                   invoice_date, risk_score, risk_band, risk_json, audit_uid
+                   invoice_date, risk_score, risk_band, risk_json, audit_uid,
+                   source_file, source_sha256
             FROM audit_runs WHERE client_id = ? AND id = ?
             """,
             (cid, int(run_id)),

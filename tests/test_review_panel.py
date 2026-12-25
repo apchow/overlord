@@ -118,3 +118,25 @@ def test_edit_and_approve_is_stored_with_the_decision(tmp_path: Path) -> None:
     assert plain["edits"] == {}
     # The audit run itself keeps what the audit recorded.
     assert storage.get_audit_run("acme", run_id, db_path=db)["vendor_gstin"] == "27AAACD1111F1Z3"
+
+
+def test_keep_source_copy_is_named_by_hash_and_stored_once(tmp_path: Path) -> None:
+    path1, sha1 = review_panel.keep_source_copy("acme", b"%PDF-1.4 demo", ".PDF", root=tmp_path)
+    path2, sha2 = review_panel.keep_source_copy("acme", b"%PDF-1.4 demo", ".pdf", root=tmp_path)
+    assert path1 == path2 and sha1 == sha2
+    assert Path(path1).parent == tmp_path / "acme"
+    assert Path(path1).name == f"{sha1[:32]}.pdf"
+    odd, _ = review_panel.keep_source_copy("../x y", b"data", ".exe", root=tmp_path)
+    assert Path(odd).parent.parent == tmp_path and Path(odd).suffix == ".bin"
+
+
+def test_source_file_round_trips_through_storage(tmp_path: Path) -> None:
+    db = tmp_path / "src.db"
+    run = storage.insert_audit_run(
+        "acme",
+        {"po_id": "P", "invoice_id": "I", "status": "FLAGGED", "source_file": "/x/a.pdf", "source_sha256": "ab"},
+        db_path=db,
+    )
+    row = storage.get_audit_run("acme", int(run["id"]), db_path=db)
+    assert row["source_file"] == "/x/a.pdf" and row["source_sha256"] == "ab"
+    assert storage.get_client_ledger("acme", db_path=db)[0]["source_file"] == "/x/a.pdf"

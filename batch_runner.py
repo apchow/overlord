@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import auto_rename
+import review_panel
 import storage
 import structured_parser
 from executive_brief import (
@@ -44,6 +45,7 @@ class BatchDocument:
     sha256: str = ""
     source_path: str = ""  # the uploaded file; for a ZIP member, the ZIP itself
     archive_member: str = ""  # path inside the ZIP, empty for a loose file
+    review_copy: str = ""  # kept copy for the split-screen review (step 9b), else ""
 
 
 # System #4 step 8a: ZIP intake limits. Named so they can be changed in one place.
@@ -126,6 +128,7 @@ def _make_doc(
     sha256: str,
     source_path: str,
     archive_member: str = "",
+    review_client_id: str | None = None,
 ) -> BatchDocument:
     text = extractor(str(data_path))
     kind = (
@@ -133,6 +136,14 @@ def _make_doc(
         if default_kind in {"po", "invoice"}
         else _classify_text_kind(name, text, default_kind="unknown")
     )
+    review_copy = ""
+    if review_client_id and kind != "po":
+        try:
+            review_copy, _ = review_panel.keep_source_copy(
+                review_client_id, data_path.read_bytes(), Path(name).suffix
+            )
+        except OSError:
+            review_copy = ""
     return BatchDocument(
         filename=name,
         text=text,
@@ -142,6 +153,7 @@ def _make_doc(
         sha256=sha256,
         source_path=source_path,
         archive_member=archive_member,
+        review_copy=review_copy,
     )
 
 
@@ -167,6 +179,7 @@ def _expand_uploads_to_docs(
     extractor: Any,
     temp_root: Path,
     skipped: list[dict[str, str]] | None = None,
+    review_client_id: str | None = None,
 ) -> list[BatchDocument]:
     """Load uploaded files and ZIP bundles into documents.
 
@@ -230,6 +243,7 @@ def _expand_uploads_to_docs(
                             sha256=hashlib.sha256(data).hexdigest(),
                             source_path=str(path),
                             archive_member=info.filename,
+                            review_client_id=review_client_id,
                         )
                     )
         elif ext in _SUPPORTED_DOC_EXTS:
@@ -241,6 +255,7 @@ def _expand_uploads_to_docs(
                     extractor,
                     sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                     source_path=str(path),
+                    review_client_id=review_client_id,
                 )
             )
         else:
@@ -383,6 +398,8 @@ def _run_unmatched_pair(
             "recovered": blocked_amt,
             "status": "FLAGGED",
             "violations": [{"rule_id": "UNMATCHED-DOC", "rule_name": missing_side, "severity": "HIGH"}],
+            "source_file": inv_doc.review_copy if inv_doc else "",
+            "source_sha256": inv_doc.sha256 if inv_doc and inv_doc.review_copy else "",
         },
         db_path=db_path,
     )
@@ -475,12 +492,14 @@ def run_batch_audit(
         tmp_path = Path(tmp_dir)
         po_has_separate_invs = bool(_coerce_file_paths(inv_files))
         intake_skipped: list[dict[str, str]] = []
+        review_cid = cid if review_panel.REVIEW_SPLIT_SCREEN else None
         po_raw_docs = _expand_uploads_to_docs(
             po_files,
             default_kind="po" if po_has_separate_invs else "unknown",
             extractor=app.extract_uploaded_document_text,
             temp_root=tmp_path,
             skipped=intake_skipped,
+            review_client_id=review_cid,
         )
         inv_raw_docs = _expand_uploads_to_docs(
             inv_files,
@@ -488,6 +507,7 @@ def run_batch_audit(
             extractor=app.extract_uploaded_document_text,
             temp_root=tmp_path,
             skipped=intake_skipped,
+            review_client_id=review_cid,
         )
 
     if not inv_raw_docs:
@@ -547,6 +567,8 @@ def run_batch_audit(
                     "currency": curr,
                     "db_path": str(db_path) if db_path is not None else "",
                     "persist_to_global_ledger": db_path is None,
+                    "source_invoice_file": inv_doc.review_copy,
+                    "source_invoice_sha256": inv_doc.sha256 if inv_doc.review_copy else "",
                     "step_logs": [],
                     "logs": [],
                 }
