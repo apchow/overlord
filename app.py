@@ -46,6 +46,7 @@ from google.genai import types
 from langgraph.graph import END, START, StateGraph
 from PIL import Image, ImageDraw
 
+import audit_risk
 import auth
 import batch_runner
 import inbox_watcher
@@ -1360,6 +1361,25 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
     persist_global = state.get("persist_to_global_ledger", active_cid == storage.DEFAULT_CLIENT_ID)
     if active_cid != storage.DEFAULT_CLIENT_ID and "persist_to_global_ledger" not in state:
         persist_global = False
+    # System #4: GST checks, matcher flags and a 0-100 risk score for the reviewer. Information only:
+    # whether the invoice is held still comes from the reconciliation and the policy engine above.
+    try:
+        prior_runs = storage.get_client_ledger(active_cid, limit=500, db_path=scoped_db_path)
+    except Exception:
+        prior_runs = []
+    assessment = audit_risk.assess_invoice(
+        po_data,
+        gr_data,
+        inv_data,
+        discrepancy,
+        policy_violations,
+        audit_risk.history_from_ledger_rows(prior_runs, po_id=po_id, invoice_id=inv_id),
+    )
+    discrepancy["gst_findings"] = assessment["gst_findings"]
+    discrepancy["matcher_flags"] = assessment["matcher_flags"]
+    discrepancy["risk"] = assessment["risk"]
+    tax_split = inv_data.get("tax_split") if isinstance(inv_data.get("tax_split"), dict) else {}
+
     stored_run: dict[str, Any] = {}
     try:
         stored_run = storage.insert_audit_run(
@@ -1375,6 +1395,15 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
                 "recovered": discrepancy["recovered"],
                 "status": "FLAGGED" if discrepancy["detected"] else "CLEARED",
                 "violations": policy_violations,
+                "vendor_gstin": inv_data.get("vendor_gstin") or po_data.get("vendor_gstin") or "",
+                "hsn_codes": list(
+                    dict.fromkeys(list(inv_data.get("hsn_codes") or []) + list(po_data.get("hsn_codes") or []))
+                ),
+                "cgst": tax_split.get("cgst", 0.0),
+                "sgst": tax_split.get("sgst", 0.0),
+                "igst": tax_split.get("igst", 0.0),
+                "invoice_date": inv_data.get("invoice_date") or "",
+                "risk": assessment["risk"],
             },
             db_path=scoped_db_path,
         )
@@ -1396,6 +1425,8 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
             "recovered": discrepancy["recovered"],
             "policy_violations": policy_violations,
             "status": "FLAGGED" if discrepancy["detected"] else "CLEARED",
+            "risk_score": assessment["risk"]["score"],
+            "risk_band": assessment["risk"]["band"],
         }) or {}
     else:
         audit_receipt = {"audit_id": None}
@@ -1431,6 +1462,11 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
 
     for v in policy_violations:
         logs.append(_log(_format_violation_line(v)))
+    risk = assessment["risk"]
+    logs.append(_log(
+        f"[RISK] Score {risk['score']}/100 ({risk['band']})"
+        + (" :: forced CRITICAL by a CRITICAL finding." if risk.get("forced_critical") else ".")
+    ))
 
     custom_rule = (state.get("custom_rule") or "").strip()
     hot_swap_violation: dict[str, Any] = {"violated": False, "rule": custom_rule}

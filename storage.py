@@ -149,6 +149,11 @@ def init_db(db_path: str | Path | None = None) -> Path:
             ("sgst", "REAL DEFAULT 0.0"),
             ("igst", "REAL DEFAULT 0.0"),
             ("audit_uid", "TEXT DEFAULT ''"),
+            # System #4: invoice date for the duplicate check, and the reviewer-facing risk score.
+            ("invoice_date", "TEXT DEFAULT ''"),
+            ("risk_score", "INTEGER"),
+            ("risk_band", "TEXT DEFAULT ''"),
+            ("risk_json", "TEXT DEFAULT ''"),
         ):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE audit_runs ADD COLUMN {col_name} {col_def}")
@@ -350,6 +355,11 @@ def insert_audit_run(
     cgst = float(record.get("cgst", 0.0) or 0.0)
     sgst = float(record.get("sgst", 0.0) or 0.0)
     igst = float(record.get("igst", 0.0) or 0.0)
+    invoice_date = str(record.get("invoice_date") or "")
+    risk = record.get("risk") if isinstance(record.get("risk"), dict) else {}
+    risk_score = int(risk["score"]) if isinstance(risk.get("score"), (int, float)) else None
+    risk_band = str(risk.get("band") or "")
+    risk_json = json.dumps(risk, ensure_ascii=False, default=str) if risk else ""
 
     with _connect(db_path) as conn:
         conn.execute(
@@ -364,8 +374,9 @@ def insert_audit_run(
             INSERT INTO audit_runs (
                 client_id, timestamp, po_id, invoice_id, vendor, audit_mode,
                 po_authorized, invoice_billed, variance, recovered, status, violations_json,
-                vendor_gstin, hsn_codes, cgst, sgst, igst
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                vendor_gstin, hsn_codes, cgst, sgst, igst,
+                invoice_date, risk_score, risk_band, risk_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cid,
@@ -385,6 +396,10 @@ def insert_audit_run(
                 cgst,
                 sgst,
                 igst,
+                invoice_date,
+                risk_score,
+                risk_band,
+                risk_json,
             ),
         )
         run_id = cur.lastrowid
@@ -408,6 +423,10 @@ def insert_audit_run(
         "cgst": cgst,
         "sgst": sgst,
         "igst": igst,
+        "invoice_date": invoice_date,
+        "risk_score": risk_score,
+        "risk_band": risk_band,
+        "risk": risk,
     }
 
 
@@ -425,7 +444,8 @@ def get_client_ledger(
             """
             SELECT id, client_id, timestamp, po_id, invoice_id, vendor, audit_mode,
                    po_authorized, invoice_billed, variance, recovered, status, violations_json,
-                   vendor_gstin, hsn_codes, cgst, sgst, igst
+                   vendor_gstin, hsn_codes, cgst, sgst, igst,
+                   invoice_date, risk_score, risk_band, risk_json
             FROM audit_runs
             WHERE client_id = ?
             ORDER BY id DESC
@@ -441,6 +461,10 @@ def get_client_ledger(
             item["violations"] = json.loads(item.pop("violations_json") or "[]")
         except Exception:
             item["violations"] = []
+        try:
+            item["risk"] = json.loads(item.pop("risk_json") or "{}")
+        except Exception:
+            item["risk"] = {}
         results.append(item)
     return results
 
