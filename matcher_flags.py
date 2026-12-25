@@ -22,6 +22,10 @@ from typing import Any
 
 TOLERANCE = 0.01
 
+# Open question 2 in docs/system4/MERGE_PROPOSAL.md: should a different invoice number with the
+# same vendor, total and date still be reported? Default: yes, as POSSIBLE_DUPLICATE_INVOICE.
+POSSIBLE_DUPLICATE_ON_AMOUNT_AND_DATE = True
+
 
 def _f(value: Any) -> float:
     try:
@@ -50,8 +54,15 @@ def _line_name(desc: Any) -> str:
     return re.sub(r"[^a-z0-9]+", " ", core).strip()
 
 
-def duplicate_flags(invoice: dict[str, Any], history: Iterable[dict[str, Any]] | None) -> list[dict[str, Any]]:
+def duplicate_flags(
+    invoice: dict[str, Any],
+    history: Iterable[dict[str, Any]] | None,
+    *,
+    possible_on_amount_and_date: bool | None = None,
+) -> list[dict[str, Any]]:
     """Compare one invoice with earlier invoices (same dict shape) for the same client."""
+    if possible_on_amount_and_date is None:
+        possible_on_amount_and_date = POSSIBLE_DUPLICATE_ON_AMOUNT_AND_DATE
     findings: list[dict[str, Any]] = []
     vendor = _vendor_key(invoice)
     number = _key(invoice.get("invoice_number"))
@@ -71,7 +82,8 @@ def duplicate_flags(invoice: dict[str, Any], history: Iterable[dict[str, Any]] |
             ))
             return findings
         if (
-            not possible_seen
+            possible_on_amount_and_date
+            and not possible_seen
             and date
             and str(prior.get("invoice_date") or "").strip() == date
             and total > 0
@@ -169,11 +181,12 @@ def compute_matcher_flags(
     invoice_data: dict[str, Any],
     *,
     history: Iterable[dict[str, Any]] | None = None,
+    possible_duplicate_on_amount_and_date: bool | None = None,
 ) -> list[dict[str, Any]]:
     """All matcher flags for one invoice, in a stable order."""
     invoice = invoice_data or {}
     return [
-        *duplicate_flags(invoice, history),
+        *duplicate_flags(invoice, history, possible_on_amount_and_date=possible_duplicate_on_amount_and_date),
         *math_flags(invoice, po_data),
         *gstin_presence_flags(invoice, po_data),
         *po_match_flags(invoice, po_data),

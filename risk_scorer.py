@@ -20,7 +20,8 @@ Weights (a first guess, see docs/system4/MERGE_PROPOSAL.md, open question 1):
 | Flagged invoice lines | 8 each, at most 24 |
 
 The total is capped at 100. Bands: LOW < 25 <= MEDIUM < 50 <= HIGH < 75 <= CRITICAL.
-Any CRITICAL finding or CRITICAL policy forces the CRITICAL band. Only LOW is bulk-approvable.
+Any CRITICAL finding or CRITICAL policy forces the CRITICAL band while
+``CRITICAL_FORCES_CRITICAL_BAND`` is True (the default). Only LOW is bulk-approvable.
 """
 from __future__ import annotations
 
@@ -36,6 +37,10 @@ VARIANCE_BASE = 10
 VARIANCE_SCALE = 30
 VARIANCE_CAP = 40
 VARIANCE_NO_PO_POINTS = 25
+
+# Open question 1 in docs/system4/MERGE_PROPOSAL.md: does one CRITICAL finding or CRITICAL policy
+# (for example DUPLICATE_INVOICE) force the CRITICAL band on its own? Default: yes.
+CRITICAL_FORCES_CRITICAL_BAND = True
 
 
 def _f(value: Any) -> float:
@@ -61,10 +66,14 @@ def score_invoice(
     policy_violations: Iterable[dict[str, Any]] | None = None,
     matcher_flags: Iterable[dict[str, Any]] | None = None,
     gst_findings: Iterable[dict[str, Any]] | None = None,
+    *,
+    force_critical: bool | None = None,
 ) -> dict[str, Any]:
     """Return ``{"score", "band", "bulk_approvable", "forced_critical", "reasons"}``."""
+    if force_critical is None:
+        force_critical = CRITICAL_FORCES_CRITICAL_BAND
     reasons: list[dict[str, Any]] = []
-    forced = False
+    critical_seen = False
     recon = reconciliation or {}
 
     variance = _f(recon.get("variance"))
@@ -89,7 +98,7 @@ def score_invoice(
 
     for v in policy_violations or []:
         severity = str(v.get("severity") or "MEDIUM").upper()
-        forced = forced or severity == "CRITICAL"
+        critical_seen = critical_seen or severity == "CRITICAL"
         reasons.append(_reason(
             "policy", str(v.get("rule_id") or v.get("id") or "POLICY"), SEVERITY_POINTS.get(severity, 15),
             str(v.get("rule_name") or v.get("reason") or "Policy rule matched."),
@@ -103,11 +112,12 @@ def score_invoice(
                 continue
             seen.add(key)
             severity = str(f.get("severity") or "MEDIUM").upper()
-            forced = forced or severity == "CRITICAL"
+            critical_seen = critical_seen or severity == "CRITICAL"
             reasons.append(_reason(source, key[0], SEVERITY_POINTS.get(severity, 15), str(f.get("detail") or "")))
 
     score = min(100, sum(r["points"] for r in reasons))
     band = band_for(score)
+    forced = bool(force_critical and critical_seen)
     if forced and band != "CRITICAL":
         band = "CRITICAL"
         score = max(score, BANDS[0][0])
