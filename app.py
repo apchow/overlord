@@ -2781,6 +2781,13 @@ ul.options li.item:hover, ul.options .item:hover, ul.options li.item.active, .op
     flex-shrink: 0;
 }
 .ov-pill--ok { color: var(--ov-green); border-color: var(--ov-green-border); background: var(--ov-green-bg); }
+.ov-sev-badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-weight: 700; border: 1px solid; }
+.ov-sev-low { color: var(--ov-green); border-color: var(--ov-green-border); background: var(--ov-green-bg); }
+.ov-sev-medium { color: #b7791f; border-color: #f6e05e; background: #fffbea; }
+.ov-sev-high, .ov-sev-critical { color: var(--ov-red); border-color: var(--ov-red-border); background: var(--ov-red-bg); }
+.ov-sev-unscored { color: inherit; opacity: 0.7; }
+.ov-review-src-text { white-space: pre-wrap; max-height: 640px; overflow: auto; font-size: 13px; }
+.ov-review-src-empty { opacity: 0.7; padding: 12px; }
 .ov-pill--alert { color: var(--ov-red); border-color: var(--ov-red-border); background: var(--ov-red-bg); }
 .ov-doc-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
 .ov-line-table { width: 100%; border-collapse: collapse; font-family: var(--ov-font-mono); font-size: 11px; }
@@ -5030,6 +5037,32 @@ def refresh_review_queue(client_id: str | None, include_decided: bool) -> tuple[
     return rows, note
 
 
+def _after_review_decision(cid: str, rid: int, saved: dict[str, Any], note: str) -> str:
+    """Chain the decision and label the hold for the improvement agent. Returns a note for the reviewer."""
+    extra = ""
+    uid = saved.get("audit_uid")
+    try:
+        # System #4: every approve/reject is also a chained ledger event for this client.
+        overlord_db.record_review_decision_event(
+            cid, rid, saved["decision"], audit_uid=uid or None, reviewer=saved.get("reviewer") or "console",
+            note=note or "", risk_score=saved.get("risk_score"), risk_band=saved.get("risk_band") or "",
+            edits=saved.get("edits") or None,
+        )
+    except Exception as exc:
+        print(f"[OVERLORD DB ERROR] Review decision not chained: {type(exc).__name__}")
+    if uid:
+        # Approving a hold means the reviewer judged it a false alarm; rejecting confirms it.
+        verdict = "false_positive" if saved["decision"] == "approved" else "confirmed"
+        rule_ids = [str(v.get("rule_id") or v.get("id") or "POLICY") for v in saved["violations"]] or ["MATCH-EXCEPTION"]
+        try:
+            for rule_id in dict.fromkeys(rule_ids):
+                overlord_db.record_audit_feedback(uid, rule_id, verdict, note or "")
+            extra = " Reviewer label recorded for the governed improvement agent."
+        except Exception as exc:
+            extra = f" (Reviewer label not recorded: {escape(str(exc))})"
+    return extra
+
+
 def submit_review_decision(
     client_id: str | None, run_id: Any, decision: str, note: str, include_decided: bool
 ) -> tuple[list[list[Any]], str]:
@@ -5045,29 +5078,117 @@ def submit_review_decision(
     except Exception as exc:
         rows, _ = refresh_review_queue(cid, include_decided)
         return rows, f"❌ {escape(str(exc))}"
-    extra = ""
-    uid = saved.get("audit_uid")
-    try:
-        # System #4: every approve/reject is also a chained ledger event for this client.
-        overlord_db.record_review_decision_event(
-            cid, rid, saved["decision"], audit_uid=uid or None, reviewer=saved.get("reviewer") or "console",
-            note=note or "", risk_score=saved.get("risk_score"), risk_band=saved.get("risk_band") or "",
-        )
-    except Exception as exc:
-        print(f"[OVERLORD DB ERROR] Review decision not chained: {type(exc).__name__}")
-    if uid:
-        # Approving a hold means the reviewer judged it a false alarm; rejecting confirms it.
-        verdict = "false_positive" if saved["decision"] == "approved" else "confirmed"
-        rule_ids = [str(v.get("rule_id") or v.get("id") or "POLICY") for v in saved["violations"]] or ["MATCH-EXCEPTION"]
-        try:
-            for rule_id in dict.fromkeys(rule_ids):
-                overlord_db.record_audit_feedback(uid, rule_id, verdict, note or "")
-            extra = " Reviewer label recorded for the governed improvement agent."
-        except Exception as exc:
-            extra = f" (Reviewer label not recorded: {escape(str(exc))})"
+    extra = _after_review_decision(cid, rid, saved, note or "")
     rows, _ = refresh_review_queue(cid, include_decided)
     word = "approved for payment" if saved["decision"] == "approved" else "rejected, hold kept"
     return rows, f"✅ Run {rid} {word}.{extra}"
+
+
+# ── System #4 step 9c: split-screen review (only built when OVERLORD_REVIEW_SPLIT_SCREEN=1) ──
+REVIEW_PANEL_OUTPUT_COUNT = 11
+
+
+def _review_source_view(source_file: str) -> tuple[str | None, str]:
+    """(image path for gr.Image, HTML for anything else) for the kept invoice copy."""
+    if not source_file:
+        return None, "<div class='ov-review-src-empty'>No source copy was kept for this run.</div>"
+    src = Path(source_file)
+    root = review_panel.review_sources_root().resolve()
+    try:
+        resolved = src.resolve()
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        return None, "<div class='ov-review-src-empty'>The source copy is outside the review folder.</div>"
+    if not resolved.is_file():
+        return None, "<div class='ov-review-src-empty'>The source copy is no longer on disk.</div>"
+    ext = resolved.suffix.lower()
+    if ext in {".png", ".jpg", ".jpeg", ".webp"}:
+        return str(resolved), ""
+    if ext == ".pdf":
+        page_png = resolved.with_suffix(".page1.png")
+        try:
+            if not page_png.exists():
+                import pymupdf  # type: ignore
+
+                with pymupdf.open(str(resolved)) as doc:
+                    doc[0].get_pixmap(dpi=110).save(str(page_png))
+            return str(page_png), ""
+        except Exception as exc:
+            return None, f"<div class='ov-review-src-empty'>Could not draw the PDF page: {escape(str(exc))}</div>"
+    text = resolved.read_text(encoding="utf-8", errors="replace")
+    return None, f"<pre class='ov-review-src-text'>{escape(text)}</pre>"
+
+
+def load_review_panel(client_id: str | None, run_id: Any) -> tuple[Any, ...]:
+    """Fill the split screen for one held run: source on the left, fields and rules on the right."""
+    cid = _resolve_client_id(client_id)
+    blank = (None, "", "", "", "", "", 0.0, 0.0, 0.0, "")
+    try:
+        rid = int(float(run_id))
+    except (TypeError, ValueError):
+        return (*blank, "⚠️ Enter the **Run** number of a row in the table.")
+    run = storage.get_audit_run(cid, rid)
+    if run is None:
+        return (*blank, f"⚠️ Run {rid} does not exist for this client.")
+    detail = review_panel.review_detail(run)
+    image, html = _review_source_view(str(run.get("source_file") or ""))
+    f = detail["fields"]
+    return (
+        image, html, detail["badge_html"], review_panel.rules_markdown(detail["rules"]),
+        f["vendor_gstin"], f["invoice_date"], f["hsn_codes"], f["cgst"], f["sgst"], f["igst"],
+        f"Run {rid} · {escape(str(detail['vendor']))} · {escape(str(detail['invoice_id']))}",
+    )
+
+
+def submit_edit_and_approve(
+    client_id: str | None, run_id: Any, note: str,
+    gstin: Any, invoice_date: Any, hsn: Any, cgst: Any, sgst: Any, igst: Any, include_decided: bool,
+) -> tuple[list[list[Any]], str]:
+    """Approve a held run with corrected GST fields. The audit run stays as recorded; edits go with the decision."""
+    cid = _resolve_client_id(client_id)
+    try:
+        rid = int(float(run_id))
+    except (TypeError, ValueError):
+        rows, _ = refresh_review_queue(cid, include_decided)
+        return rows, "⚠️ Enter the **Run** number of a row in the table."
+    run = storage.get_audit_run(cid, rid)
+    if run is None:
+        rows, _ = refresh_review_queue(cid, include_decided)
+        return rows, f"❌ Run {rid} does not exist for this client."
+    submitted = {"vendor_gstin": gstin, "invoice_date": invoice_date, "hsn_codes": hsn,
+                 "cgst": cgst, "sgst": sgst, "igst": igst}
+    changes, errors = review_panel.clean_edits(review_panel.current_fields(run), submitted)
+    rows, _ = refresh_review_queue(cid, include_decided)
+    if errors:
+        return rows, "❌ Not saved. " + " ".join(escape(e) for e in errors)
+    if not changes:
+        return rows, "ℹ️ No field was changed. Use **Approve** to approve as recorded."
+    try:
+        saved = storage.record_review_decision(cid, rid, "approved", note or "", reviewer="console", edits=changes)
+    except Exception as exc:
+        return rows, f"❌ {escape(str(exc))}"
+    extra = _after_review_decision(cid, rid, saved, note or "")
+    rows, _ = refresh_review_queue(cid, include_decided)
+    fixed = ", ".join(review_panel.FIELD_LABELS[k] for k in changes)
+    return rows, f"✅ Run {rid} approved with corrections to {escape(fixed)}.{extra}"
+
+
+def bulk_approve_low_risk(client_id: str | None, include_decided: bool) -> tuple[list[list[Any]], str]:
+    """Approve every pending held run in the LOW risk band. Unscored runs are never included."""
+    cid = _resolve_client_id(client_id)
+    ids = review_panel.bulk_approvable_ids(storage.list_review_queue(cid))
+    done: list[int] = []
+    for rid in ids:
+        try:
+            saved = storage.record_review_decision(cid, rid, "approved", "bulk approve: LOW risk", reviewer="console")
+        except Exception:
+            continue
+        _after_review_decision(cid, rid, saved, "bulk approve: LOW risk")
+        done.append(rid)
+    rows, _ = refresh_review_queue(cid, include_decided)
+    if not done:
+        return rows, "No pending runs are in the LOW risk band."
+    return rows, f"✅ Approved {len(done)} LOW-risk run(s): {', '.join(str(i) for i in done)}."
 
 
 def _enter_audit_console() -> tuple[Any, Any]:
@@ -5513,6 +5634,30 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                         review_submit_btn = gr.Button("Record Decision", elem_classes=["ov-exec-btn"], scale=2)
                         review_refresh_btn = gr.Button("Refresh Queue", elem_classes=["ov-quick-btn"], scale=1)
                         review_show_decided = gr.Checkbox(label="Show decided", value=False, scale=1)
+                    if review_panel.REVIEW_SPLIT_SCREEN:
+                        gr.HTML('<div class="ov-doc-header"><span class="ov-doc-title">SPLIT-SCREEN REVIEW</span></div>')
+                        rv_title_md = gr.Markdown("Enter a Run # above and press **Open in split screen**.")
+                        with gr.Row():
+                            rv_open_btn = gr.Button("Open in split screen", elem_classes=["ov-quick-btn"], scale=1)
+                            rv_bulk_btn = gr.Button("Approve all LOW risk", elem_classes=["ov-quick-btn"], scale=1)
+                        with gr.Row(equal_height=False):
+                            with gr.Column(scale=1):
+                                rv_src_image = gr.Image(label="Source invoice", type="filepath", interactive=False)
+                                rv_src_html = gr.HTML()
+                            with gr.Column(scale=1):
+                                rv_badge_html = gr.HTML()
+                                rv_rules_md = gr.Markdown()
+                                rv_gstin = gr.Textbox(label=review_panel.FIELD_LABELS["vendor_gstin"])
+                                rv_date = gr.Textbox(label=review_panel.FIELD_LABELS["invoice_date"])
+                                rv_hsn = gr.Textbox(label=review_panel.FIELD_LABELS["hsn_codes"])
+                                with gr.Row():
+                                    rv_cgst = gr.Number(label=review_panel.FIELD_LABELS["cgst"])
+                                    rv_sgst = gr.Number(label=review_panel.FIELD_LABELS["sgst"])
+                                    rv_igst = gr.Number(label=review_panel.FIELD_LABELS["igst"])
+                                with gr.Row():
+                                    rv_approve_btn = gr.Button("Approve", elem_classes=["ov-exec-btn"])
+                                    rv_edit_btn = gr.Button("Edit & Approve", elem_classes=["ov-exec-btn"])
+                                    rv_reject_btn = gr.Button("Reject", elem_classes=["ov-quick-btn"])
 
                 with gr.Tab("Batch Leakage Audit (Client Mode)"):
                     batch_state = gr.State(None)
@@ -5772,6 +5917,35 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         outputs=[review_table, review_note_md],
         queue=False,
     )
+    if review_panel.REVIEW_SPLIT_SCREEN:
+        rv_panel_outputs = [
+            rv_src_image, rv_src_html, rv_badge_html, rv_rules_md,
+            rv_gstin, rv_date, rv_hsn, rv_cgst, rv_sgst, rv_igst, rv_title_md,
+        ]
+        assert len(rv_panel_outputs) == REVIEW_PANEL_OUTPUT_COUNT
+        rv_open_btn.click(
+            fn=load_review_panel, inputs=[client_selector, review_run_id], outputs=rv_panel_outputs, queue=False,
+        )
+        for _rv_btn, _rv_word in ((rv_approve_btn, "Approved"), (rv_reject_btn, "Rejected")):
+            _rv_btn.click(
+                fn=lambda cid, rid, note, inc, word=_rv_word: submit_review_decision(cid, rid, word, note, inc),
+                inputs=[client_selector, review_run_id, review_comment, review_show_decided],
+                outputs=[review_table, review_note_md],
+                queue=False,
+            )
+        rv_edit_btn.click(
+            fn=submit_edit_and_approve,
+            inputs=[client_selector, review_run_id, review_comment, rv_gstin, rv_date, rv_hsn,
+                    rv_cgst, rv_sgst, rv_igst, review_show_decided],
+            outputs=[review_table, review_note_md],
+            queue=False,
+        )
+        rv_bulk_btn.click(
+            fn=bulk_approve_low_risk,
+            inputs=[client_selector, review_show_decided],
+            outputs=[review_table, review_note_md],
+            queue=False,
+        )
     for _btn, (_label, _prefix) in zip(sample_buttons, SAMPLE_SCENARIO_BUTTONS, strict=True):
         _btn.click(
             fn=lambda prefix=_prefix: _enter_console_with_scenario(prefix),
