@@ -29,6 +29,11 @@ the chained ledger runs on the local SQLite file, as on `main`.
 | `System #4 step 5: ...` | `client_id` column on `overlord_db` audits and ledger events; `list_audits`, `list_compliance_events` and `verify_compliance_ledger` take `client_id`; every approve/reject in the review queue becomes a chained `REVIEW_DECISION` event; every workspace is chained, not only the default one; the flat JSONL receipt is now only a fallback. `tests/test_ledger_clients.py` (4 tests). | Yes: `overlord_db.py`, `app.py`, `batch_runner.py`, `storage.py` |
 | `System #4 step 6: ...` | `Risk_Score`, `Risk_Band`, `Risk_Reasons` appended after the 22 existing Tally/Zoho CSV columns. `tests/test_system4_export.py` (2 tests). | Yes: `executive_brief.py`, `batch_runner.py` |
 | `System #4 step 7: ...` | `tests/test_system4_e2e.py`: intake, risk score, approve, Tally/Zoho CSV, then the SHA-256 chain verified for that client. | One line in `storage.py` (ledger rows also return `audit_uid`) |
+| `System #4 step 8a: ...` | ZIP intake limits (500 files, 25 MB a file, 250 MB a ZIP), macOS/Windows junk files skipped, and a list of skipped files (broken ZIP, nested ZIP, unsafe path, unsupported type, too big) shown under the batch and inbox results. Each document also keeps its SHA-256 and where it came from. `tests/test_system4_intake.py` (6 tests). | Yes: `batch_runner.py`, `app.py` |
+| `System #4 step 8b: ...` | `auto_rename.py` (stdlib) suggests `<client>_<vendor>_<invoice>_<YYYY-MM-DD>.<ext>`; every batch row carries `suggested_filename` and its source file. The inbox watcher renames processed invoice files to that name only with `OVERLORD_AUTO_RENAME=1`. `tests/test_auto_rename.py` (5), `tests/test_system4_rename_inbox.py` (3). | Yes: `batch_runner.py`, `inbox_watcher.py` |
+| `System #4 step 9a: ...` | `review_panel.py` (stdlib): editable GST fields, triggered rules, severity badge, field checks for Edit & Approve, LOW-only bulk list. `review_decisions.edits_json` stores what a reviewer corrected; new `storage.get_audit_run`. `tests/test_review_panel.py` (6). | Yes: `storage.py`, `overlord_db.py` (additive) |
+| `System #4 step 9b: ...` | With `OVERLORD_REVIEW_SPLIT_SCREEN=1`, a copy of each invoice is kept under `workspace/review_sources/<client>/` and the audit run records it (`source_file`, `source_sha256`). `tests/test_review_panel.py` (+2), `tests/test_system4_review_sources.py` (2). | Yes: `batch_runner.py`, `app.py`, `storage.py` |
+| `System #4 step 9c: ...` | The split screen itself, in the Review Queue tab, only with the same flag: invoice on the left (image, first PDF page, or text), badge, rules and editable fields on the right, with Approve, Edit & Approve, Reject and Approve all LOW risk. `tests/test_system4_review_screen.py` (5). | Yes: `app.py` |
 
 The four new modules are standard library only, take the dicts Overlord already builds
 (`po_data`, `gr_data`, `invoice_data`, the `reconcile_three_way` result, `evaluate_policies`
@@ -45,6 +50,24 @@ output), return new lists or dicts, and never change their inputs.
 - `workspace/receipts/overlord_audit.jsonl` is no longer written on every audit. It is written only
   if the database write fails. Set `OVERLORD_JSONL_RECEIPTS=1` to keep a copy of every receipt.
 - Approving or rejecting in the review queue adds a `REVIEW_DECISION` event to the chain.
+
+## What changes for a user of the app (steps 8a to 9c)
+
+- A broken ZIP in a batch is now listed as skipped instead of stopping the batch with an error.
+  `__MACOSX/`, `.DS_Store` and `Thumbs.db` inside a ZIP are skipped without a note.
+- Everything else in 8b to 9c is off unless you set the flag: no file is renamed, no source copy
+  is kept and the Review Queue tab looks as it does on `main`.
+
+## Settings added in steps 8a to 9c
+
+| Setting | Default | What it does |
+|---|---|---|
+| `batch_runner.ZIP_MAX_MEMBERS` / `ZIP_MAX_MEMBER_BYTES` / `ZIP_MAX_TOTAL_BYTES` | 500 / 25 MB / 250 MB | Limits for one ZIP; files past them are listed as skipped. |
+| `batch_runner.ZIP_SKIP_OS_JUNK` | on | Skips macOS and Windows junk files inside a ZIP. |
+| `OVERLORD_AUTO_RENAME` | off | Inbox watcher renames processed invoices to the suggested name. |
+| `auto_rename.AUTO_RENAME_DAY_FIRST` | on | Reads `03/04/2026` as 3 April, as on Indian invoices. |
+| `OVERLORD_REVIEW_SPLIT_SCREEN` | off | Keeps invoice copies and shows the split-screen review. |
+| `review_panel.BULK_APPROVE_BANDS` | `("LOW",)` | Bands that "Approve all LOW risk" may approve. Unscored runs never are. |
 
 ## Your two open questions, behind named defaults
 
@@ -74,7 +97,10 @@ python -m pytest -q tests/test_gst_validator.py tests/test_matcher_flags.py test
 ## What was and wasn't run
 
 - The stdlib-only test files (`test_gst_validator`, `test_matcher_flags`, `test_risk_scorer`,
-  `test_audit_risk`, 33 tests) passed locally with pytest.
+  `test_audit_risk`, `test_auto_rename`, `test_review_panel`, 46 tests) passed locally with pytest.
+  The intake tests in `test_system4_intake.py` also passed locally with the app modules stubbed.
+- The split screen was not opened in a browser; its handlers are covered by tests, and the
+  Gradio layout is only built when the flag is on.
 - The full suite and `ruff` were not run locally, because the app's dependencies aren't installed
   in this workspace. CI on the draft PR runs `ruff check .` and the full suite on Python 3.10, 3.12
   and 3.13, plus the Docker build. Results per commit are in the PR's checks; the latest counts are
@@ -83,9 +109,15 @@ python -m pytest -q tests/test_gst_validator.py tests/test_matcher_flags.py test
 
 ## Not done yet
 
-- The split-screen review UI (source document beside editable GST fields, Edit & Approve,
-  LOW-only bulk approve). The data it needs is now stored; the screen is not built.
-- ZIP/email intake and the auto-rename step from the proposal.
+- Red boxes on the source invoice. The split screen shows the invoice and lists the triggered
+  rules beside it, but doesn't draw boxes on the page: that needs word positions from the OCR,
+  which the parser doesn't keep today.
+- KhataSync intake. KhataSync exports a JSON list of reconciliation results and a Tally CSV;
+  there is no `intake_batch_v1.json` format yet. Which file should Overlord read? That's your call.
+- Folder, Drive and Gmail intake already existed on `main` (see AUDIT.md); step 8a only hardened
+  the ZIP part. An earlier version of this file wrongly listed ZIP/email intake as missing.
 - `HUMAN_AUDIT_FEEDBACK` events (the existing reviewer-label event) don't carry `client_id` yet;
   the new `REVIEW_DECISION` event does.
+- Kept source copies are never cleaned up. Fine for a local SQLite workspace; a deployed app
+  would need a retention rule.
 - Postgres for the deployed app. The code already accepts `DATABASE_URL`; nothing was set up.
