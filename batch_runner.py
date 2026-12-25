@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import auto_rename
 import storage
 import structured_parser
 from executive_brief import (
@@ -307,6 +308,27 @@ def pair_po_and_invoice_docs(
     return paired
 
 
+def _invoice_source_fields(
+    client_id: str,
+    inv_doc: BatchDocument | None,
+    vendor: str,
+    invoice_id: str,
+    invoice_date: str,
+) -> dict[str, str]:
+    """Where the invoice came from, plus the name auto-rename would give it (step 8b)."""
+    if inv_doc is None:
+        return {}
+    return {
+        "source_invoice_file": inv_doc.filename,
+        "source_invoice_path": inv_doc.source_path,
+        "source_invoice_member": inv_doc.archive_member,
+        "source_invoice_sha256": inv_doc.sha256,
+        "suggested_filename": auto_rename.suggest_filename(
+            client_id, vendor, invoice_id, invoice_date, inv_doc.filename
+        ),
+    }
+
+
 def _top_violation_summary(
     violations: list[dict[str, Any]],
     discrepancy: dict[str, Any],
@@ -378,6 +400,15 @@ def _run_unmatched_pair(
         "top_violation": missing_side,
         "line_item_count": len(po_parsed.get("line_items") or []) + len(inv_parsed.get("line_items") or []),
     }
+    row.update(
+        _invoice_source_fields(
+            client_id,
+            inv_doc,
+            str(inv_parsed.get("vendor") or vendor),
+            inv_id,
+            str(inv_parsed.get("invoice_date") or ""),
+        )
+    )
     ctx = {
         "executed": True,
         "po_id": po_id,
@@ -569,6 +600,7 @@ def run_batch_audit(
                     "violations": p_violations,
                     "risk": disc.get("risk") if isinstance(disc.get("risk"), dict) else {},
                 }
+                row.update(_invoice_source_fields(cid, inv_doc, vendor, inv_id, row["invoice_date"]))
                 summary_rows.append(row)
                 pair_contexts.append({
                     "executed": True,

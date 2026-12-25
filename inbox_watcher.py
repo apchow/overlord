@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import auto_rename
 import batch_runner
 import storage
 from executive_brief import export_batch_executive_brief
@@ -36,6 +37,10 @@ BASE_DIR = Path(__file__).resolve().parent
 WORKSPACE_DIR = Path(os.environ.get("OVERLORD_WORKSPACE_DIR") or BASE_DIR / "workspace")
 DEFAULT_WATCH_ROOT = WORKSPACE_DIR / "inbox"
 DEFAULT_EXPORT_ROOT = WORKSPACE_DIR / "exports"
+# System #4 step 8b: off by default, so processed files keep their "<stamp>_<name>" names.
+# OVERLORD_AUTO_RENAME=1 moves each loose invoice file to
+# processed/<client>_<vendor>_<invoice>_<date>.<ext> instead. ZIPs and POs keep the old naming.
+AUTO_RENAME_PROCESSED = os.getenv("OVERLORD_AUTO_RENAME", "0").strip() == "1"
 SUPPORTED_WATCH_EXTS: set[str] = {".pdf", ".txt", ".zip", ".png", ".jpg", ".jpeg", ".webp"}
 
 
@@ -244,6 +249,17 @@ def fetch_gmail_attachments(
     return saved_files, f"Fetched {len(saved_files)} attachment/bill file(s) from Gmail IMAP."
 
 
+def _suggested_names_for_loose_invoices(batch_result: dict[str, Any]) -> dict[str, str]:
+    """Map each loose invoice file's path to its suggested name. ZIP members are left out."""
+    names: dict[str, str] = {}
+    for row in batch_result.get("summary_rows") or []:
+        path = str(row.get("source_invoice_path") or "")
+        name = str(row.get("suggested_filename") or "")
+        if path and name and not row.get("source_invoice_member") and path not in names:
+            names[path] = name
+    return names
+
+
 def scan_client_inbox_once(
     client_id: str = storage.DEFAULT_CLIENT_ID,
     *,
@@ -260,8 +276,13 @@ def scan_client_inbox_once(
     db_path: str | Path | None = None,
     drive_opener: Any = None,
     imap_factory: Any = imaplib.IMAP4_SSL,
+    auto_rename_files: bool | None = None,
 ) -> dict[str, Any]:
-    """Run one non-blocking poll-and-audit cycle for ``client_id`` across Folder/Drive/Gmail."""
+    """Run one non-blocking poll-and-audit cycle for ``client_id`` across Folder/Drive/Gmail.
+
+    ``auto_rename_files`` (default: ``AUTO_RENAME_PROCESSED``) renames processed loose
+    invoice files to their suggested names; the result's ``renamed`` lists each move.
+    """
     storage.init_db(db_path=db_path)
     cid = storage.normalize_client_id(client_id)
     folder = Path(watch_dir) if watch_dir else client_inbox_dir(cid, watch_root=watch_root)
@@ -306,6 +327,7 @@ def scan_client_inbox_once(
             "watch_dir": str(folder),
             "files_ingested": 0,
             "processed_paths": [],
+            "renamed": [],
             "pairs_audited": 0,
             "flagged_count": 0,
             "cleared_count": 0,
@@ -336,8 +358,16 @@ def scan_client_inbox_once(
     processed_paths: list[str] = []
     processed_dir = folder / "processed"
     processed_dir.mkdir(parents=True, exist_ok=True)
+    rename_on = AUTO_RENAME_PROCESSED if auto_rename_files is None else bool(auto_rename_files)
+    suggested_by_path = _suggested_names_for_loose_invoices(batch_result) if rename_on else {}
+    renamed: list[dict[str, str]] = []
     for src_file in incoming:
-        dest = processed_dir / f"{stamp}_{src_file.name}"
+        suggested = suggested_by_path.get(str(src_file))
+        if suggested:
+            dest = auto_rename.unique_path(processed_dir, suggested)
+            renamed.append({"from": src_file.name, "to": dest.name})
+        else:
+            dest = processed_dir / f"{stamp}_{src_file.name}"
         shutil.move(str(src_file), str(dest))
         processed_paths.append(str(dest))
 
@@ -366,6 +396,7 @@ def scan_client_inbox_once(
         "watch_dir": str(folder),
         "files_ingested": len(incoming),
         "processed_paths": processed_paths,
+        "renamed": renamed,
         "pairs_audited": kpis["total_pairs_audited"],
         "flagged_count": kpis["flagged_count"],
         "cleared_count": kpis["cleared_count"],
