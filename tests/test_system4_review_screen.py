@@ -9,6 +9,7 @@ import pytest
 
 import app
 import overlord_db
+import review_boxes
 import review_panel
 import storage
 
@@ -108,3 +109,27 @@ def test_app_builds_the_split_screen_only_with_its_setting(tmp_path):
         results[flag] = json.loads(out.stdout.strip().splitlines()[-1])
     assert results == {"0": [False, False], "1": [True, True]}
 
+
+def test_pdf_source_gets_red_boxes_where_the_rule_points(db, tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    from PIL import Image
+
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "TAX INVOICE NO.: INV-777", fontsize=12)
+    page.insert_text((72, 300), "TOTAL DUE: 1,400.00", fontsize=12)
+    data = doc.tobytes()
+    doc.close()
+    src, _ = review_panel.keep_source_copy("acme", data, ".pdf")
+    assert review_boxes.load_words(src), "word positions were not kept beside the PDF"
+    rid = _run(db, source_file=src, invoice_id="INV-777")
+    with sqlite3.connect(db) as conn:  # point the risk reason at the billed total
+        conn.execute("UPDATE audit_runs SET risk_json = ? WHERE id = ?", (json.dumps({
+            "score": 70, "band": "HIGH",
+            "reasons": [{"code": "MATH_MISMATCH", "points": 30, "detail": "but the document says 1,400.00."}],
+        }), rid))
+    image, html, *_ = app.load_review_panel("acme", rid)
+    assert image and image.endswith(".boxes.png") and "1 place(s) boxed" in html
+    with Image.open(image) as img:
+        reds = sum(1 for px in img.convert("RGB").getdata() if px == review_boxes.BOX_COLOR)
+    assert reds > 100

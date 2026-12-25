@@ -52,6 +52,7 @@ import batch_runner
 import inbox_watcher
 import overlord_db
 import policy_engine
+import review_boxes
 import review_panel
 import storage
 import structured_parser
@@ -2788,6 +2789,8 @@ ul.options li.item:hover, ul.options .item:hover, ul.options li.item.active, .op
 .ov-sev-unscored { color: inherit; opacity: 0.7; }
 .ov-review-src-text { white-space: pre-wrap; max-height: 640px; overflow: auto; font-size: 13px; }
 .ov-review-src-empty { opacity: 0.7; padding: 12px; }
+.ov-review-src-note { font-size: 12px; opacity: 0.8; padding: 4px 0; }
+.ov-review-hit { background: transparent; color: inherit; outline: 2px solid #dc2626; border-radius: 2px; }
 .ov-pill--alert { color: var(--ov-red); border-color: var(--ov-red-border); background: var(--ov-red-bg); }
 .ov-doc-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
 .ov-line-table { width: 100%; border-collapse: collapse; font-family: var(--ov-font-mono); font-size: 11px; }
@@ -5088,8 +5091,12 @@ def submit_review_decision(
 REVIEW_PANEL_OUTPUT_COUNT = 11
 
 
-def _review_source_view(source_file: str) -> tuple[str | None, str]:
-    """(image path for gr.Image, HTML for anything else) for the kept invoice copy."""
+def _review_source_view(source_file: str, run: dict[str, Any] | None = None) -> tuple[str | None, str]:
+    """(image path for gr.Image, HTML for anything else) for the kept invoice copy.
+
+    With a run, the places its triggered rules point at are boxed in red: on a text PDF from
+    the kept word positions, on a text source by marking the words. Images get no boxes.
+    """
     if not source_file:
         return None, "<div class='ov-review-src-empty'>No source copy was kept for this run.</div>"
     src = Path(source_file)
@@ -5101,22 +5108,40 @@ def _review_source_view(source_file: str) -> tuple[str | None, str]:
         return None, "<div class='ov-review-src-empty'>The source copy is outside the review folder.</div>"
     if not resolved.is_file():
         return None, "<div class='ov-review-src-empty'>The source copy is no longer on disk.</div>"
+    terms = review_boxes.highlight_terms(run) if run else []
     ext = resolved.suffix.lower()
     if ext in {".png", ".jpg", ".jpeg", ".webp"}:
-        return str(resolved), ""
+        note = "<div class='ov-review-src-note'>Scanned image: no word positions, so nothing is boxed.</div>"
+        return str(resolved), note if terms else ""
     if ext == ".pdf":
         page_png = resolved.with_suffix(".page1.png")
+        dpi = 110
         try:
             if not page_png.exists():
                 import pymupdf  # type: ignore
 
                 with pymupdf.open(str(resolved)) as doc:
-                    doc[0].get_pixmap(dpi=110).save(str(page_png))
-            return str(page_png), ""
+                    doc[0].get_pixmap(dpi=dpi).save(str(page_png))
         except Exception as exc:
             return None, f"<div class='ov-review-src-empty'>Could not draw the PDF page: {escape(str(exc))}</div>"
+        if not terms:
+            return str(page_png), ""
+        pages = review_boxes.load_words(resolved)
+        boxes = review_boxes.find_boxes(pages, terms)
+        if not pages:
+            return str(page_png), "<div class='ov-review-src-note'>No text layer in this PDF, so nothing is boxed.</div>"
+        page1 = [b for b in boxes if b["page"] == 0]
+        try:
+            boxed = review_boxes.draw_boxes(page_png, page1, scale=dpi / 72.0)
+        except Exception as exc:
+            return str(page_png), f"<div class='ov-review-src-note'>Could not draw boxes: {escape(str(exc))}</div>"
+        later = len(boxes) - len(page1)
+        note = f"{len(page1)} place(s) boxed in red on page 1" + (f", {later} more on later pages." if later else ".")
+        if not boxes:
+            note = "The flagged figures were not found on the page, so nothing is boxed."
+        return str(boxed), f"<div class='ov-review-src-note'>{escape(note)}</div>"
     text = resolved.read_text(encoding="utf-8", errors="replace")
-    return None, f"<pre class='ov-review-src-text'>{escape(text)}</pre>"
+    return None, f"<pre class='ov-review-src-text'>{review_boxes.mark_text_html(text, terms)}</pre>"
 
 
 def load_review_panel(client_id: str | None, run_id: Any) -> tuple[Any, ...]:
@@ -5131,7 +5156,7 @@ def load_review_panel(client_id: str | None, run_id: Any) -> tuple[Any, ...]:
     if run is None:
         return (*blank, f"⚠️ Run {rid} does not exist for this client.")
     detail = review_panel.review_detail(run)
-    image, html = _review_source_view(str(run.get("source_file") or ""))
+    image, html = _review_source_view(str(run.get("source_file") or ""), run)
     f = detail["fields"]
     return (
         image, html, detail["badge_html"], review_panel.rules_markdown(detail["rules"]),
