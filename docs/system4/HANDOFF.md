@@ -34,6 +34,9 @@ the chained ledger runs on the local SQLite file, as on `main`.
 | `System #4 step 9a: ...` | `review_panel.py` (stdlib): editable GST fields, triggered rules, severity badge, field checks for Edit & Approve, LOW-only bulk list. `review_decisions.edits_json` stores what a reviewer corrected; new `storage.get_audit_run`. `tests/test_review_panel.py` (6). | Yes: `storage.py`, `overlord_db.py` (additive) |
 | `System #4 step 9b: ...` | With `OVERLORD_REVIEW_SPLIT_SCREEN=1`, a copy of each invoice is kept under `workspace/review_sources/<client>/` and the audit run records it (`source_file`, `source_sha256`). `tests/test_review_panel.py` (+2), `tests/test_system4_review_sources.py` (2). | Yes: `batch_runner.py`, `app.py`, `storage.py` |
 | `System #4 step 9c: ...` | The split screen itself, in the Review Queue tab, only with the same flag: invoice on the left (image, first PDF page, or text), badge, rules and editable fields on the right, with Approve, Edit & Approve, Reject and Approve all LOW risk. `tests/test_system4_review_screen.py` (5). | Yes: `app.py` |
+| `System #4 step 9d: ...` | A test that starts the app with the split-screen setting off and on and checks the review buttons exist only when it is on. | No (test only) |
+| `System #4 step 10a: ...` | `review_boxes.py`: what each triggered rule points at (invoice number for a duplicate, the stated total for a math mismatch, the GSTIN, GST amounts or rate, otherwise the held total) and where those words are on the page. A kept PDF also gets its word positions saved beside it as `<sha>.words.json`. `tests/test_review_boxes.py` (5). | Yes: `review_panel.py` |
+| `System #4 step 10b: ...` | The split screen draws red boxes on page 1 of a text PDF and says how many it drew; a text source marks the same words with a red outline. `tests/test_system4_review_screen.py` (+1, builds a real PDF). | Yes: `app.py` |
 
 The four new modules are standard library only, take the dicts Overlord already builds
 (`po_data`, `gr_data`, `invoice_data`, the `reconcile_three_way` result, `evaluate_policies`
@@ -51,14 +54,14 @@ output), return new lists or dicts, and never change their inputs.
   if the database write fails. Set `OVERLORD_JSONL_RECEIPTS=1` to keep a copy of every receipt.
 - Approving or rejecting in the review queue adds a `REVIEW_DECISION` event to the chain.
 
-## What changes for a user of the app (steps 8a to 9c)
+## What changes for a user of the app (steps 8a to 10b)
 
 - A broken ZIP in a batch is now listed as skipped instead of stopping the batch with an error.
   `__MACOSX/`, `.DS_Store` and `Thumbs.db` inside a ZIP are skipped without a note.
-- Everything else in 8b to 9c is off unless you set the flag: no file is renamed, no source copy
+- Everything else in 8b to 10b is off unless you set the flag: no file is renamed, no source copy
   is kept and the Review Queue tab looks as it does on `main`.
 
-## Settings added in steps 8a to 9c
+## Settings added in steps 8a to 10b
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -66,7 +69,8 @@ output), return new lists or dicts, and never change their inputs.
 | `batch_runner.ZIP_SKIP_OS_JUNK` | on | Skips macOS and Windows junk files inside a ZIP. |
 | `OVERLORD_AUTO_RENAME` | off | Inbox watcher renames processed invoices to the suggested name. |
 | `auto_rename.AUTO_RENAME_DAY_FIRST` | on | Reads `03/04/2026` as 3 April, as on Indian invoices. |
-| `OVERLORD_REVIEW_SPLIT_SCREEN` | off | Keeps invoice copies and shows the split-screen review. |
+| `OVERLORD_REVIEW_SPLIT_SCREEN` | off | Keeps invoice copies (and PDF word positions) and shows the split-screen review with red boxes. |
+| `review_boxes.BOX_COLOR` / `BOX_WIDTH` | red / 3 px | How the boxes look. |
 | `review_panel.BULK_APPROVE_BANDS` | `("LOW",)` | Bands that "Approve all LOW risk" may approve. Unscored runs never are. |
 
 ## Your two open questions, behind named defaults
@@ -97,10 +101,10 @@ python -m pytest -q tests/test_gst_validator.py tests/test_matcher_flags.py test
 ## What was and wasn't run
 
 - The stdlib-only test files (`test_gst_validator`, `test_matcher_flags`, `test_risk_scorer`,
-  `test_audit_risk`, `test_auto_rename`, `test_review_panel`, 46 tests) passed locally with pytest.
+  `test_audit_risk`, `test_auto_rename`, `test_review_panel`, `test_review_boxes`, 51 tests) passed locally with pytest.
   The intake tests in `test_system4_intake.py` also passed locally with the app modules stubbed.
-- The split screen was not opened in a browser; its handlers are covered by tests, and the
-  Gradio layout is only built when the flag is on.
+- The split screen was not opened in a browser; its handlers are covered by tests, and a CI test
+  starts the app with the setting on and off and checks the screen is only built when it is on.
 - The full suite and `ruff` were not run locally, because the app's dependencies aren't installed
   in this workspace. CI on the draft PR runs `ruff check .` and the full suite on Python 3.10, 3.12
   and 3.13, plus the Docker build. Results per commit are in the PR's checks; the latest counts are
@@ -109,9 +113,12 @@ python -m pytest -q tests/test_gst_validator.py tests/test_matcher_flags.py test
 
 ## Not done yet
 
-- Red boxes on the source invoice. The split screen shows the invoice and lists the triggered
-  rules beside it, but doesn't draw boxes on the page: that needs word positions from the OCR,
-  which the parser doesn't keep today.
+- Red boxes on scanned invoices. Boxes work on PDFs with a text layer and on text files. A scan
+  (image, or a PDF with no text) is read by Gemini OCR, which returns text without positions, so
+  the screen says nothing could be boxed. Boxing scans needs an OCR that returns word boxes.
+- Boxes are drawn on page 1 only; boxes on later pages are counted in the note.
+- The split screen was not opened in a browser. Running the app here needs the project's packages
+  installed, which I didn't do without your yes. CI starts the app with the setting on and off.
 - KhataSync intake. KhataSync exports a JSON list of reconciliation results and a Tally CSV;
   there is no `intake_batch_v1.json` format yet. Which file should Overlord read? That's your call.
 - Folder, Drive and Gmail intake already existed on `main` (see AUDIT.md); step 8a only hardened
