@@ -85,3 +85,26 @@ def test_bulk_approve_takes_low_band_only(db):
     assert f"{low}" in msg and "1 LOW-risk" in msg
     pending = [r["id"] for r in storage.list_review_queue("acme", db_path=db)]
     assert pending == [high]
+
+
+def test_app_builds_the_split_screen_only_with_its_setting(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    probe = (
+        "import app, json\n"
+        "labels = [getattr(b, 'value', None) for b in app.demo.blocks.values()]\n"
+        "print(json.dumps(['Edit & Approve' in labels, 'Approve all LOW risk' in labels]))\n"
+    )
+    root = Path(__file__).resolve().parents[1]
+    results = {}
+    for flag in ("0", "1"):
+        env = {**os.environ, "OVERLORD_REVIEW_SPLIT_SCREEN": flag, "OVERLORD_LIVE_LLM": "0",
+               "OVERLORD_DB_PATH": str(tmp_path / f"build{flag}.db"), "OVERLORD_WORKSPACE_DIR": str(tmp_path / "ws")}
+        out = subprocess.run([sys.executable, "-c", probe], cwd=root, env=env, capture_output=True, text=True,
+                             timeout=240)
+        assert out.returncode == 0, out.stderr[-2000:]
+        results[flag] = json.loads(out.stdout.strip().splitlines()[-1])
+    assert results == {"0": [False, False], "1": [True, True]}
+
