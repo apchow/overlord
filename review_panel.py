@@ -19,6 +19,7 @@ from typing import Any
 
 import auto_rename
 import gst_validator
+import review_boxes
 
 # Off by default: the Review Queue tab stays as it is on main, and no source copies are kept.
 REVIEW_SPLIT_SCREEN = os.getenv("OVERLORD_REVIEW_SPLIT_SCREEN", "0").strip() == "1"
@@ -214,4 +215,30 @@ def keep_source_copy(
     target = folder / f"{sha[:32]}{suffix}"
     if not target.exists():
         target.write_bytes(data)
+    if suffix == ".pdf" and not review_boxes.words_sidecar(target).exists():
+        pages = pdf_word_positions(target)
+        if pages:
+            review_boxes.save_words(target, pages)
     return str(target), sha
+
+
+def pdf_word_positions(path: str | Path, max_pages: int = 20) -> list[dict[str, Any]]:
+    """Word positions (PDF points) per page from a text PDF, or [] when there are none to read.
+
+    Scanned PDFs and images have no text layer, so they get no boxes; the OCR path returns
+    text only, without positions.
+    """
+    try:
+        import pymupdf  # type: ignore
+    except Exception:
+        return []
+    pages: list[dict[str, Any]] = []
+    try:
+        with pymupdf.open(str(path)) as doc:
+            for page in list(doc)[:max_pages]:
+                words = [[round(w[0], 2), round(w[1], 2), round(w[2], 2), round(w[3], 2), w[4]]
+                         for w in page.get_text("words")]
+                pages.append({"width": page.rect.width, "height": page.rect.height, "words": words})
+    except Exception:
+        return []
+    return pages if any(p["words"] for p in pages) else []
