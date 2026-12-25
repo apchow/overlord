@@ -683,7 +683,7 @@ def record_review_decision(
     cid = normalize_client_id(client_id)
     with _connect(db_path) as conn:
         run = conn.execute(
-            "SELECT id, audit_uid, violations_json FROM audit_runs WHERE id = ? AND client_id = ?",
+            "SELECT id, audit_uid, violations_json, risk_score, risk_band FROM audit_runs WHERE id = ? AND client_id = ?",
             (int(run_id), cid),
         ).fetchone()
         if run is None:
@@ -708,4 +708,6 @@ def record_review_decision(
         "decided_at": decided_at,
         "audit_uid": run["audit_uid"] or "",
         "violations": violations,
+        "risk_score": run["risk_score"],
+        "risk_band": run["risk_band"] or "",
     }

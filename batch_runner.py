@@ -407,7 +407,7 @@ def run_batch_audit(
                     "client_id": cid,
                     "currency": curr,
                     "db_path": str(db_path) if db_path is not None else "",
-                    "persist_to_global_ledger": db_path is None and cid == storage.DEFAULT_CLIENT_ID,
+                    "persist_to_global_ledger": db_path is None,
                     "step_logs": [],
                     "logs": [],
                 }

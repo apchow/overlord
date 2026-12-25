@@ -215,6 +215,9 @@ HEADING_PATTERN = re.compile(
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WORKSPACE_DIR = os.environ.get("OVERLORD_WORKSPACE_DIR") or os.path.join(BASE_DIR, "workspace")
 AUDIT_RECEIPTS_PATH = os.path.join(WORKSPACE_DIR, "receipts", "overlord_audit.jsonl")
+# System #4: the hash-chained database ledger is the record. The flat JSONL file is written only
+# when the database write fails, unless OVERLORD_JSONL_RECEIPTS=1 keeps a copy of every receipt.
+KEEP_JSONL_RECEIPT_COPY = os.getenv("OVERLORD_JSONL_RECEIPTS", "0") == "1"
 CERT_EXPORT_DIR = os.path.join(WORKSPACE_DIR, "exports")
 
 
@@ -253,7 +256,7 @@ def extract_uploaded_document_text(file_path: str | None) -> str:
 
 
 def log_audit_receipt(record: dict[str, Any]) -> dict[str, Any]:
-    """Persist an audit record to SQLite/PostgreSQL + fsync'd JSONL compatibility ledger."""
+    """Persist an audit record to the hash-chained SQLite/PostgreSQL ledger (JSONL only as fallback)."""
     os.makedirs(os.path.dirname(AUDIT_RECEIPTS_PATH), exist_ok=True)
     entry = {
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -261,6 +264,8 @@ def log_audit_receipt(record: dict[str, Any]) -> dict[str, Any]:
     }
     try:
         entry = overlord_db.persist_audit_record(entry)
+        if not KEEP_JSONL_RECEIPT_COPY:
+            return entry
     except Exception as exc:
         print(f"[OVERLORD DB ERROR] Audit record persisted to JSONL fallback only: {type(exc).__name__}")
     line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
@@ -336,10 +341,9 @@ def build_ledger_rows_and_total(client_id: str | None = None) -> tuple[list[list
             return rows, round(recovered_total, 2)
     except Exception:
         pass
-    if active_cid != storage.DEFAULT_CLIENT_ID:
-        return [], 0.0
     try:
-        db_records = overlord_db.list_audits(limit=50)
+        # The chained ledger is filtered by client, so another workspace never sees these rows.
+        db_records = overlord_db.list_audits(limit=50, client_id=active_cid)
         if db_records:
             rows = []
             recovered_total = 0.0
@@ -359,6 +363,8 @@ def build_ledger_rows_and_total(client_id: str | None = None) -> tuple[list[list
             return rows, round(recovered_total, 2)
     except Exception:
         pass
+    if active_cid != storage.DEFAULT_CLIENT_ID:
+        return [], 0.0
     records = read_audit_receipts(limit=50)
     rows: list[list[Any]] = []
     total_recovered = 0.0
@@ -1358,9 +1364,9 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
         state.get("client_id") or _RUNTIME_STATE.get("active_client_id", storage.DEFAULT_CLIENT_ID)
     )
     scoped_db_path = (state.get("db_path") or "").strip() or None
-    persist_global = state.get("persist_to_global_ledger", active_cid == storage.DEFAULT_CLIENT_ID)
-    if active_cid != storage.DEFAULT_CLIENT_ID and "persist_to_global_ledger" not in state:
-        persist_global = False
+    # System #4: every chained ledger entry carries its client_id and readers filter by it, so every
+    # workspace is chained, not only the default one. A run on a scoped test DB stays out of it.
+    persist_global = state.get("persist_to_global_ledger", scoped_db_path is None)
     # System #4: GST checks, matcher flags and a 0-100 risk score for the reviewer. Information only:
     # whether the invoice is held still comes from the reconciliation and the policy engine above.
     try:
@@ -5006,6 +5012,14 @@ def submit_review_decision(
         return rows, f"❌ {escape(str(exc))}"
     extra = ""
     uid = saved.get("audit_uid")
+    try:
+        # System #4: every approve/reject is also a chained ledger event for this client.
+        overlord_db.record_review_decision_event(
+            cid, rid, saved["decision"], audit_uid=uid or None, reviewer=saved.get("reviewer") or "console",
+            note=note or "", risk_score=saved.get("risk_score"), risk_band=saved.get("risk_band") or "",
+        )
+    except Exception as exc:
+        print(f"[OVERLORD DB ERROR] Review decision not chained: {type(exc).__name__}")
     if uid:
         # Approving a hold means the reviewer judged it a false alarm; rejecting confirms it.
         verdict = "false_positive" if saved["decision"] == "approved" else "confirmed"

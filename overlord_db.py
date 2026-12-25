@@ -26,6 +26,7 @@ from sqlalchemy import (
     event,
     func,
     inspect,
+    or_,
     select,
 )
 from sqlalchemy.engine import Engine, make_url
@@ -41,6 +42,8 @@ class AuditRun(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    # System #4: the workspace (client) the audit belongs to. "" on rows written before this column.
+    client_id: Mapped[str] = mapped_column(String(120), default="", index=True)
     po_id: Mapped[str] = mapped_column(String(120), default="")
     invoice_id: Mapped[str] = mapped_column(String(120), default="")
     audit_mode: Mapped[str] = mapped_column(String(80), default="3-Way Match")
@@ -93,6 +96,9 @@ class ComplianceEvent(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     event_type: Mapped[str] = mapped_column(String(100), index=True)
+    # System #4: copied from record["client_id"] for filtering. The hash covers the record itself,
+    # so the client is chained wherever the record names it. "" on events written before this column.
+    client_id: Mapped[str] = mapped_column(String(120), default="", index=True)
     audit_id: Mapped[str | None] = mapped_column(ForeignKey("audit_runs.id", ondelete="RESTRICT"), nullable=True, index=True)
     record: Mapped[dict[str, Any]] = mapped_column(JSON)
     previous_hash: Mapped[str] = mapped_column(String(64))
@@ -111,6 +117,8 @@ class LedgerHead(Base):
 # out of the code folder, which is read-only on serverless hosts such as Vercel.
 _workspace = Path(os.environ.get("OVERLORD_WORKSPACE_DIR") or Path(__file__).resolve().parent / "workspace")
 _workspace.mkdir(parents=True, exist_ok=True)
+# Same value as storage.DEFAULT_CLIENT_ID; rows written before the client column existed belong to it.
+LEGACY_CLIENT_ID = "default_demo"
 _DEFAULT_URL = f"sqlite:///{(_workspace / 'overlord.sqlite3').as_posix()}"
 _engine: Engine | None = None
 _Session = None
@@ -164,6 +172,14 @@ def init_db() -> None:
     if "scenario_name" not in audit_columns:
         with engine.begin() as connection:
             connection.exec_driver_sql("ALTER TABLE audit_runs ADD COLUMN scenario_name VARCHAR(160) NOT NULL DEFAULT ''")
+    if "client_id" not in audit_columns:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("ALTER TABLE audit_runs ADD COLUMN client_id VARCHAR(120) NOT NULL DEFAULT ''")
+    # Adding a column is not an UPDATE, so the append-only triggers allow it; old events keep "".
+    event_columns = {column["name"] for column in inspect(engine).get_columns("compliance_events")}
+    if "client_id" not in event_columns:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("ALTER TABLE compliance_events ADD COLUMN client_id VARCHAR(120) NOT NULL DEFAULT ''")
     if _database_url.startswith("sqlite:"):
         with engine.begin() as connection:
             connection.exec_driver_sql("PRAGMA journal_mode=WAL")
@@ -215,6 +231,7 @@ def _append_compliance_event(session, event_type: str, audit_id: str | None,
     session.add(ComplianceEvent(
         created_at=timestamp, event_type=event_type, audit_id=audit_id, record=record,
         previous_hash=previous_hash, entry_hash=entry_hash,
+        client_id=str(record.get("client_id") or "")[:120],
     ))
     head.head_hash = entry_hash
     head.event_count += 1
@@ -235,6 +252,7 @@ def persist_audit_record(record: dict[str, Any]) -> dict[str, Any]:
             session.add(AuditRun(
                 id=audit_id,
                 created_at=timestamp,
+                client_id=str(entry.get("client_id") or "")[:120],
                 po_id=str(entry.get("po_id", "")),
                 invoice_id=str(entry.get("invoice_id", "")),
                 audit_mode=str(entry.get("audit_mode", "3-Way Match")),
@@ -335,11 +353,25 @@ def list_audit_feedback(limit: int = 200) -> list[dict[str, Any]]:
                 for row in rows]
 
 
-def list_audits(limit: int = 20) -> list[dict[str, Any]]:
+def _client_filter(column, client_id: str | None):
+    """Rows for one client. Rows written before the client column existed count as the default client."""
+    cid = str(client_id or "").strip()
+    if not cid:
+        return None
+    if cid == LEGACY_CLIENT_ID:
+        return or_(column == cid, column == "")
+    return column == cid
+
+
+def list_audits(limit: int = 20, client_id: str | None = None) -> list[dict[str, Any]]:
     init_db()
     Session = _get_session_factory()
     with Session() as session:
-        rows = session.scalars(select(AuditRun).order_by(AuditRun.created_at.desc()).limit(max(1, min(limit, 100)))).all()
+        query = select(AuditRun)
+        condition = _client_filter(AuditRun.client_id, client_id)
+        if condition is not None:
+            query = query.where(condition)
+        rows = session.scalars(query.order_by(AuditRun.created_at.desc()).limit(max(1, min(limit, 100)))).all()
         return [{"audit_id": row.id, "created_at": row.created_at.isoformat(), "po_id": row.po_id,
                  "invoice_id": row.invoice_id, "audit_mode": row.audit_mode, "status": row.status,
                  "po_authorized": row.po_authorized, "invoice_billed": row.invoice_billed,
@@ -355,15 +387,26 @@ def get_audit(audit_id: str) -> dict[str, Any] | None:
         return row.raw_record if row else None
 
 
-def verify_compliance_ledger() -> dict[str, Any]:
-    """Validate every DB ledger link and event payload hash from genesis onward."""
+def verify_compliance_ledger(client_id: str | None = None) -> dict[str, Any]:
+    """Validate every DB ledger link and event payload hash from genesis onward.
+
+    The chain is shared by every client, so it is always checked whole. With ``client_id`` the
+    result also counts that client's events and checks that each one's record names the client.
+    """
     init_db()
     Session = _get_session_factory()
     expected_previous = "0" * 64
     checked = 0
+    client_checked = 0
+    cid = str(client_id or "").strip()
     with Session() as session:
         rows = session.scalars(select(ComplianceEvent).order_by(ComplianceEvent.id.asc())).all()
         for row in rows:
+            if cid and row.client_id == cid:
+                if str((row.record or {}).get("client_id") or "") != cid:
+                    return {"valid": False, "events_checked": checked, "failed_event_id": row.id,
+                            "reason": "client_id_mismatch"}
+                client_checked += 1
             if row.previous_hash != expected_previous:
                 return {"valid": False, "events_checked": checked, "failed_event_id": row.id, "reason": "previous_hash_mismatch"}
             calculated = hashlib.sha256((expected_previous + _canonical_json(row.record)).encode("utf-8")).hexdigest()
@@ -374,7 +417,56 @@ def verify_compliance_ledger() -> dict[str, Any]:
         head = session.get(LedgerHead, 1)
         if head and (head.head_hash != expected_previous or head.event_count != checked):
             return {"valid": False, "events_checked": checked, "reason": "ledger_head_mismatch"}
-    return {"valid": True, "events_checked": checked, "head_hash": expected_previous}
+    result: dict[str, Any] = {"valid": True, "events_checked": checked, "head_hash": expected_previous}
+    if cid:
+        result["client_id"] = cid
+        result["client_events_checked"] = client_checked
+    return result
+
+
+def list_compliance_events(client_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    """Newest-first chained events, optionally for one client."""
+    init_db()
+    Session = _get_session_factory()
+    with Session() as session:
+        query = select(ComplianceEvent)
+        condition = _client_filter(ComplianceEvent.client_id, client_id)
+        if condition is not None:
+            query = query.where(condition)
+        rows = session.scalars(query.order_by(ComplianceEvent.id.desc()).limit(max(1, min(limit, 1000)))).all()
+        return [{"id": row.id, "created_at": row.created_at.isoformat(), "event_type": row.event_type,
+                 "client_id": row.client_id, "audit_id": row.audit_id, "record": row.record,
+                 "entry_hash": row.entry_hash} for row in rows]
+
+
+def record_review_decision_event(
+    client_id: str,
+    run_id: int,
+    decision: str,
+    *,
+    audit_uid: str | None = None,
+    reviewer: str = "console",
+    note: str = "",
+    risk_score: int | None = None,
+    risk_band: str = "",
+) -> dict[str, Any]:
+    """Append one REVIEW_DECISION event for an approve/reject in the review queue."""
+    normalized = str(decision or "").strip().lower()
+    if normalized not in {"approved", "rejected"}:
+        raise ValueError("decision must be 'approved' or 'rejected'")
+    init_db()
+    Session = _get_session_factory()
+    with Session.begin() as session:
+        created = datetime.now(timezone.utc)
+        linked = audit_uid if audit_uid and session.get(AuditRun, audit_uid) is not None else None
+        payload = {
+            "event": "REVIEW_DECISION", "client_id": str(client_id), "run_id": int(run_id),
+            "audit_id": audit_uid or None, "decision": normalized, "reviewer": str(reviewer)[:120],
+            "note": str(note or "")[:1000], "risk_score": risk_score, "risk_band": str(risk_band or ""),
+            "timestamp": created.isoformat(),
+        }
+        entry_hash = _append_compliance_event(session, "REVIEW_DECISION", linked, dict(payload), created)
+    return {**payload, "entry_hash": entry_hash}
 
 
 def database_health() -> dict[str, Any]:
