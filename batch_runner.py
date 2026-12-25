@@ -459,6 +459,7 @@ def run_batch_audit(
                     "top_violation": top_viol,
                     "line_item_count": pair_items,
                     "violations": p_violations,
+                    "risk": disc.get("risk") if isinstance(disc.get("risk"), dict) else {},
                 }
                 summary_rows.append(row)
                 pair_contexts.append({

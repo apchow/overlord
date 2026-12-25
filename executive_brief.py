@@ -590,6 +590,7 @@ def build_brief_data(
         "tax_amount": _money(invoice_data.get("tax_amount", inv_tax.get("total_tax", 0.0))),
         "audit_mode": str(audit_ctx.get("audit_mode") or "3-Way Match"),
         "status": status,
+        "risk": discrepancy.get("risk") if isinstance(discrepancy.get("risk"), dict) else {},
         "total_documents_processed": 2 if "2-Way" in str(audit_ctx.get("audit_mode", "")) else 3,
         "total_line_items_processed": total_items,
         "total_policy_rules_evaluated": int(audit_ctx.get("policy_rule_count", len(violations)) or len(violations)),
@@ -1341,6 +1342,22 @@ def render_batch_brief_csv(batch_brief: dict[str, Any]) -> str:
     return output.getvalue()
 
 
+def _risk_columns(row: dict[str, Any]) -> dict[str, Any]:
+    """System #4 columns, appended after the Tally/Zoho columns so existing imports keep working."""
+    risk = row.get("risk") if isinstance(row.get("risk"), dict) else {}
+    score = row.get("risk_score", risk.get("score"))
+    band = row.get("risk_band") or risk.get("band") or ""
+    reasons = row.get("risk_reasons")
+    if reasons is None:
+        reasons = [str(r.get("code") or "") for r in risk.get("reasons") or [] if isinstance(r, dict)]
+    codes = reasons if isinstance(reasons, (list, tuple)) else [reasons]
+    return {
+        "Risk_Score": "" if score is None or score == "" else int(score),
+        "Risk_Band": str(band),
+        "Risk_Reasons": "; ".join(dict.fromkeys(str(c) for c in codes if str(c).strip())),
+    }
+
+
 def render_tally_zoho_csv(brief_or_batch: dict[str, Any]) -> str:
     """Render a clean, flat TallyPrime / Zoho Books import-ready accounting CSV."""
     output = io.StringIO(newline="")
@@ -1350,6 +1367,7 @@ def render_tally_zoho_csv(brief_or_batch: dict[str, Any]) -> str:
         "Subtotal", "CGST", "SGST", "IGST", "Total_Tax",
         "Billed", "Approved", "Hold_Amount", "Status",
         "Ledger_Account", "Tax_Ledger", "Narration",
+        "Risk_Score", "Risk_Band", "Risk_Reasons",
     ]
     writer = csv.DictWriter(output, fieldnames=fieldnames)
     writer.writeheader()
@@ -1359,7 +1377,10 @@ def render_tally_zoho_csv(brief_or_batch: dict[str, Any]) -> str:
         c_name = str(brief_or_batch.get("client_name", ""))
         gen_dt = str(brief_or_batch.get("generated_at_utc", ""))
         for row in brief_or_batch.get("per_invoice_rows") or []:
-            writer.writerow(_compute_accounting_fields(row, currency=curr, client_name=c_name, default_date=gen_dt))
+            writer.writerow({
+                **_compute_accounting_fields(row, currency=curr, client_name=c_name, default_date=gen_dt),
+                **_risk_columns(row),
+            })
     else:
         excs = brief_or_batch.get("top_3_exceptions") or []
         single_row = {
@@ -1383,14 +1404,15 @@ def render_tally_zoho_csv(brief_or_batch: dict[str, Any]) -> str:
             "top_violation": excs[0]["title"] if excs else "",
             "violations": [{"action": e.get("action", "")} for e in excs],
         }
-        writer.writerow(
-            _compute_accounting_fields(
+        writer.writerow({
+            **_compute_accounting_fields(
                 single_row,
                 currency=str(brief_or_batch.get("currency", "USD")),
                 client_name=str(brief_or_batch.get("client_id", "")),
                 default_date=str(brief_or_batch.get("generated_at_utc", "")),
-            )
-        )
+            ),
+            **_risk_columns(brief_or_batch),
+        })
     return output.getvalue()
 
 
