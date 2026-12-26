@@ -5108,6 +5108,9 @@ def import_khatasync_export(
         f"✅ Imported {result['imported']} KhataSync record(s): "
         f"{result['held']} held for review, {result['cleared']} cleared."
     )
+    currency = str((storage.get_client(cid) or {}).get("currency") or "USD").strip().upper()
+    if currency != "INR":
+        note += f" KhataSync amounts are in INR; this workspace's currency is set to {escape(currency)}."
     if result["skipped"]:
         note += f" Skipped {len(result['skipped'])}: " + "; ".join(
             f"{escape(s['file'])} ({escape(s['reason'])})" for s in result["skipped"][:5]

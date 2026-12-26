@@ -30,7 +30,7 @@ def test_import_handler_fills_the_queue(db, tmp_path):
         "invoiceTotalInr": 6490.0, "daysRemainingMsmed": 4, "payableInr": 5900.0, "disputedInr": 590.0,
     }]), encoding="utf-8")
     rows, note = app.import_khatasync_export("acme", str(export), False)
-    assert "Imported 1" in note and "1 held" in note
+    assert "Imported 1" in note and "1 held" in note and "in INR" in note
     assert any("INV-77" in " ".join(str(c) for c in row) for row in rows)
 
 
