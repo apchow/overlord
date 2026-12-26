@@ -149,9 +149,23 @@ def init_db(db_path: str | Path | None = None) -> Path:
             ("sgst", "REAL DEFAULT 0.0"),
             ("igst", "REAL DEFAULT 0.0"),
             ("audit_uid", "TEXT DEFAULT ''"),
+            # System #4: invoice date for the duplicate check, and the reviewer-facing risk score.
+            ("invoice_date", "TEXT DEFAULT ''"),
+            ("risk_score", "INTEGER"),
+            ("risk_band", "TEXT DEFAULT ''"),
+            ("risk_json", "TEXT DEFAULT ''"),
+            # System #4 step 9b: the kept copy of the invoice the reviewer sees (split screen only).
+            ("source_file", "TEXT DEFAULT ''"),
+            ("source_sha256", "TEXT DEFAULT ''"),
         ):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE audit_runs ADD COLUMN {col_name} {col_def}")
+        # System #4 step 9a: fields a reviewer corrected with Edit & Approve, as JSON.
+        decision_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(review_decisions)").fetchall()
+        }
+        if "edits_json" not in decision_cols:
+            conn.execute("ALTER TABLE review_decisions ADD COLUMN edits_json TEXT DEFAULT ''")
         now = _utc_now()
         conn.execute(
             """
@@ -350,6 +364,13 @@ def insert_audit_run(
     cgst = float(record.get("cgst", 0.0) or 0.0)
     sgst = float(record.get("sgst", 0.0) or 0.0)
     igst = float(record.get("igst", 0.0) or 0.0)
+    invoice_date = str(record.get("invoice_date") or "")
+    risk = record.get("risk") if isinstance(record.get("risk"), dict) else {}
+    risk_score = int(risk["score"]) if isinstance(risk.get("score"), (int, float)) else None
+    risk_band = str(risk.get("band") or "")
+    risk_json = json.dumps(risk, ensure_ascii=False, default=str) if risk else ""
+    source_file = str(record.get("source_file") or "")
+    source_sha256 = str(record.get("source_sha256") or "")
 
     with _connect(db_path) as conn:
         conn.execute(
@@ -364,8 +385,9 @@ def insert_audit_run(
             INSERT INTO audit_runs (
                 client_id, timestamp, po_id, invoice_id, vendor, audit_mode,
                 po_authorized, invoice_billed, variance, recovered, status, violations_json,
-                vendor_gstin, hsn_codes, cgst, sgst, igst
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                vendor_gstin, hsn_codes, cgst, sgst, igst,
+                invoice_date, risk_score, risk_band, risk_json, source_file, source_sha256
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cid,
@@ -385,6 +407,12 @@ def insert_audit_run(
                 cgst,
                 sgst,
                 igst,
+                invoice_date,
+                risk_score,
+                risk_band,
+                risk_json,
+                source_file,
+                source_sha256,
             ),
         )
         run_id = cur.lastrowid
@@ -408,6 +436,12 @@ def insert_audit_run(
         "cgst": cgst,
         "sgst": sgst,
         "igst": igst,
+        "invoice_date": invoice_date,
+        "risk_score": risk_score,
+        "risk_band": risk_band,
+        "risk": risk,
+        "source_file": source_file,
+        "source_sha256": source_sha256,
     }
 
 
@@ -425,7 +459,9 @@ def get_client_ledger(
             """
             SELECT id, client_id, timestamp, po_id, invoice_id, vendor, audit_mode,
                    po_authorized, invoice_billed, variance, recovered, status, violations_json,
-                   vendor_gstin, hsn_codes, cgst, sgst, igst
+                   vendor_gstin, hsn_codes, cgst, sgst, igst,
+                   invoice_date, risk_score, risk_band, risk_json, audit_uid,
+                   source_file, source_sha256
             FROM audit_runs
             WHERE client_id = ?
             ORDER BY id DESC
@@ -441,6 +477,10 @@ def get_client_ledger(
             item["violations"] = json.loads(item.pop("violations_json") or "[]")
         except Exception:
             item["violations"] = []
+        try:
+            item["risk"] = json.loads(item.pop("risk_json") or "{}")
+        except Exception:
+            item["risk"] = {}
         results.append(item)
     return results
 
@@ -650,8 +690,14 @@ def record_review_decision(
     note: str = "",
     reviewer: str = "",
     db_path: str | Path | None = None,
+    edits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Approve (release payment) or reject (keep the hold) a held run of this client."""
+    """Approve (release payment) or reject (keep the hold) a held run of this client.
+
+    ``edits`` (System #4 Edit & Approve) is ``{field: {"from": old, "to": new}}`` for the
+    fields the reviewer corrected. It is stored with the decision; the audit run itself is
+    left as it was recorded.
+    """
     verdict = str(decision or "").strip().lower()
     if verdict not in REVIEW_DECISIONS:
         raise ValueError(f"decision must be one of: {', '.join(REVIEW_DECISIONS)}")
@@ -659,16 +705,19 @@ def record_review_decision(
     cid = normalize_client_id(client_id)
     with _connect(db_path) as conn:
         run = conn.execute(
-            "SELECT id, audit_uid, violations_json FROM audit_runs WHERE id = ? AND client_id = ?",
+            "SELECT id, audit_uid, violations_json, risk_score, risk_band FROM audit_runs WHERE id = ? AND client_id = ?",
             (int(run_id), cid),
         ).fetchone()
         if run is None:
             raise ValueError(f"Run {run_id} does not exist for client {cid!r}.")
         decided_at = _utc_now()
+        clean_edits = edits if isinstance(edits, dict) and edits else {}
+        edits_json = json.dumps(clean_edits, ensure_ascii=False, default=str) if clean_edits else ""
         cur = conn.execute(
-            "INSERT INTO review_decisions (client_id, audit_run_id, decision, note, reviewer, decided_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (cid, int(run_id), verdict, str(note or "")[:1000], str(reviewer or "")[:120], decided_at),
+            "INSERT INTO review_decisions "
+            "(client_id, audit_run_id, decision, note, reviewer, decided_at, edits_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (cid, int(run_id), verdict, str(note or "")[:1000], str(reviewer or "")[:120], decided_at, edits_json),
         )
     try:
         violations = json.loads(run["violations_json"] or "[]")
@@ -684,4 +733,41 @@ def record_review_decision(
         "decided_at": decided_at,
         "audit_uid": run["audit_uid"] or "",
         "violations": violations,
+        "risk_score": run["risk_score"],
+        "risk_band": run["risk_band"] or "",
+        "edits": clean_edits,
     }
+
+
+def get_audit_run(
+    client_id: str,
+    run_id: int,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """One audit run of this client, shaped like a ``get_client_ledger`` row, or None."""
+    init_db(db_path)
+    cid = normalize_client_id(client_id)
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT id, client_id, timestamp, po_id, invoice_id, vendor, audit_mode,
+                   po_authorized, invoice_billed, variance, recovered, status, violations_json,
+                   vendor_gstin, hsn_codes, cgst, sgst, igst,
+                   invoice_date, risk_score, risk_band, risk_json, audit_uid,
+                   source_file, source_sha256
+            FROM audit_runs WHERE client_id = ? AND id = ?
+            """,
+            (cid, int(run_id)),
+        ).fetchone()
+    if row is None:
+        return None
+    item = dict(row)
+    try:
+        item["violations"] = json.loads(item.pop("violations_json") or "[]")
+    except Exception:
+        item["violations"] = []
+    try:
+        item["risk"] = json.loads(item.pop("risk_json") or "{}")
+    except Exception:
+        item["risk"] = {}
+    return item

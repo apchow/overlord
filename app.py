@@ -46,11 +46,15 @@ from google.genai import types
 from langgraph.graph import END, START, StateGraph
 from PIL import Image, ImageDraw
 
+import audit_risk
 import auth
 import batch_runner
 import inbox_watcher
+import khatasync_intake
 import overlord_db
 import policy_engine
+import review_boxes
+import review_panel
 import storage
 import structured_parser
 from executive_brief import export_batch_executive_brief, export_executive_brief
@@ -214,6 +218,9 @@ HEADING_PATTERN = re.compile(
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WORKSPACE_DIR = os.environ.get("OVERLORD_WORKSPACE_DIR") or os.path.join(BASE_DIR, "workspace")
 AUDIT_RECEIPTS_PATH = os.path.join(WORKSPACE_DIR, "receipts", "overlord_audit.jsonl")
+# System #4: the hash-chained database ledger is the record. The flat JSONL file is written only
+# when the database write fails, unless OVERLORD_JSONL_RECEIPTS=1 keeps a copy of every receipt.
+KEEP_JSONL_RECEIPT_COPY = os.getenv("OVERLORD_JSONL_RECEIPTS", "0") == "1"
 CERT_EXPORT_DIR = os.path.join(WORKSPACE_DIR, "exports")
 
 
@@ -252,7 +259,7 @@ def extract_uploaded_document_text(file_path: str | None) -> str:
 
 
 def log_audit_receipt(record: dict[str, Any]) -> dict[str, Any]:
-    """Persist an audit record to SQLite/PostgreSQL + fsync'd JSONL compatibility ledger."""
+    """Persist an audit record to the hash-chained SQLite/PostgreSQL ledger (JSONL only as fallback)."""
     os.makedirs(os.path.dirname(AUDIT_RECEIPTS_PATH), exist_ok=True)
     entry = {
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -260,6 +267,8 @@ def log_audit_receipt(record: dict[str, Any]) -> dict[str, Any]:
     }
     try:
         entry = overlord_db.persist_audit_record(entry)
+        if not KEEP_JSONL_RECEIPT_COPY:
+            return entry
     except Exception as exc:
         print(f"[OVERLORD DB ERROR] Audit record persisted to JSONL fallback only: {type(exc).__name__}")
     line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
@@ -335,10 +344,9 @@ def build_ledger_rows_and_total(client_id: str | None = None) -> tuple[list[list
             return rows, round(recovered_total, 2)
     except Exception:
         pass
-    if active_cid != storage.DEFAULT_CLIENT_ID:
-        return [], 0.0
     try:
-        db_records = overlord_db.list_audits(limit=50)
+        # The chained ledger is filtered by client, so another workspace never sees these rows.
+        db_records = overlord_db.list_audits(limit=50, client_id=active_cid)
         if db_records:
             rows = []
             recovered_total = 0.0
@@ -358,6 +366,8 @@ def build_ledger_rows_and_total(client_id: str | None = None) -> tuple[list[list
             return rows, round(recovered_total, 2)
     except Exception:
         pass
+    if active_cid != storage.DEFAULT_CLIENT_ID:
+        return [], 0.0
     records = read_audit_receipts(limit=50)
     rows: list[list[Any]] = []
     total_recovered = 0.0
@@ -791,6 +801,30 @@ class _OptionalOverlordState(TypedDict, total=False):
     client_id: str
     db_path: str
     persist_to_global_ledger: bool
+    # System #4 step 9b: a kept copy of the uploaded invoice, set by the batch runner.
+    source_invoice_file: str
+    source_invoice_sha256: str
+
+
+def _review_source_for_state(state: dict[str, Any], client_id: str) -> tuple[str, str]:
+    """The document the split-screen reviewer will see for this run (System #4 step 9b).
+
+    Off by default. With OVERLORD_REVIEW_SPLIT_SCREEN=1, the batch runner's kept copy of the
+    uploaded file is used; otherwise the invoice text is kept as a .txt copy.
+    """
+    if not review_panel.REVIEW_SPLIT_SCREEN:
+        return "", ""
+    kept = str(state.get("source_invoice_file") or "")
+    if kept:
+        return kept, str(state.get("source_invoice_sha256") or "")
+    text = str(state.get("invoice_text") or "")
+    if not text.strip():
+        return "", ""
+    try:
+        return review_panel.keep_source_copy(client_id, text.encode("utf-8"), ".txt")
+    except OSError as exc:
+        print(f"[OVERLORD REVIEW] Source copy not kept: {type(exc).__name__}")
+        return "", ""
 
 
 class OverlordState(_OptionalOverlordState):
@@ -1357,9 +1391,29 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
         state.get("client_id") or _RUNTIME_STATE.get("active_client_id", storage.DEFAULT_CLIENT_ID)
     )
     scoped_db_path = (state.get("db_path") or "").strip() or None
-    persist_global = state.get("persist_to_global_ledger", active_cid == storage.DEFAULT_CLIENT_ID)
-    if active_cid != storage.DEFAULT_CLIENT_ID and "persist_to_global_ledger" not in state:
-        persist_global = False
+    # System #4: every chained ledger entry carries its client_id and readers filter by it, so every
+    # workspace is chained, not only the default one. A run on a scoped test DB stays out of it.
+    persist_global = state.get("persist_to_global_ledger", scoped_db_path is None)
+    # System #4: GST checks, matcher flags and a 0-100 risk score for the reviewer. Information only:
+    # whether the invoice is held still comes from the reconciliation and the policy engine above.
+    try:
+        prior_runs = storage.get_client_ledger(active_cid, limit=500, db_path=scoped_db_path)
+    except Exception:
+        prior_runs = []
+    assessment = audit_risk.assess_invoice(
+        po_data,
+        gr_data,
+        inv_data,
+        discrepancy,
+        policy_violations,
+        audit_risk.history_from_ledger_rows(prior_runs, po_id=po_id, invoice_id=inv_id),
+    )
+    discrepancy["gst_findings"] = assessment["gst_findings"]
+    discrepancy["matcher_flags"] = assessment["matcher_flags"]
+    discrepancy["risk"] = assessment["risk"]
+    tax_split = inv_data.get("tax_split") if isinstance(inv_data.get("tax_split"), dict) else {}
+    source_file, source_sha = _review_source_for_state(state, active_cid)
+
     stored_run: dict[str, Any] = {}
     try:
         stored_run = storage.insert_audit_run(
@@ -1375,6 +1429,17 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
                 "recovered": discrepancy["recovered"],
                 "status": "FLAGGED" if discrepancy["detected"] else "CLEARED",
                 "violations": policy_violations,
+                "vendor_gstin": inv_data.get("vendor_gstin") or po_data.get("vendor_gstin") or "",
+                "hsn_codes": list(
+                    dict.fromkeys(list(inv_data.get("hsn_codes") or []) + list(po_data.get("hsn_codes") or []))
+                ),
+                "cgst": tax_split.get("cgst", 0.0),
+                "sgst": tax_split.get("sgst", 0.0),
+                "igst": tax_split.get("igst", 0.0),
+                "invoice_date": inv_data.get("invoice_date") or "",
+                "risk": assessment["risk"],
+                "source_file": source_file,
+                "source_sha256": source_sha,
             },
             db_path=scoped_db_path,
         )
@@ -1396,6 +1461,8 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
             "recovered": discrepancy["recovered"],
             "policy_violations": policy_violations,
             "status": "FLAGGED" if discrepancy["detected"] else "CLEARED",
+            "risk_score": assessment["risk"]["score"],
+            "risk_band": assessment["risk"]["band"],
         }) or {}
     else:
         audit_receipt = {"audit_id": None}
@@ -1431,6 +1498,11 @@ def auditor_node(state: OverlordState) -> dict[str, Any]:
 
     for v in policy_violations:
         logs.append(_log(_format_violation_line(v)))
+    risk = assessment["risk"]
+    logs.append(_log(
+        f"[RISK] Score {risk['score']}/100 ({risk['band']})"
+        + (" :: forced CRITICAL by a CRITICAL finding." if risk.get("forced_critical") else ".")
+    ))
 
     custom_rule = (state.get("custom_rule") or "").strip()
     hot_swap_violation: dict[str, Any] = {"violated": False, "rule": custom_rule}
@@ -2711,6 +2783,15 @@ ul.options li.item:hover, ul.options .item:hover, ul.options li.item.active, .op
     flex-shrink: 0;
 }
 .ov-pill--ok { color: var(--ov-green); border-color: var(--ov-green-border); background: var(--ov-green-bg); }
+.ov-sev-badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-weight: 700; border: 1px solid; }
+.ov-sev-low { color: var(--ov-green); border-color: var(--ov-green-border); background: var(--ov-green-bg); }
+.ov-sev-medium { color: #b7791f; border-color: #f6e05e; background: #fffbea; }
+.ov-sev-high, .ov-sev-critical { color: var(--ov-red); border-color: var(--ov-red-border); background: var(--ov-red-bg); }
+.ov-sev-unscored { color: inherit; opacity: 0.7; }
+.ov-review-src-text { white-space: pre-wrap; max-height: 640px; overflow: auto; font-size: 13px; }
+.ov-review-src-empty { opacity: 0.7; padding: 12px; }
+.ov-review-src-note { font-size: 12px; opacity: 0.8; padding: 4px 0; }
+.ov-review-hit { background: transparent; color: inherit; outline: 2px solid #dc2626; border-radius: 2px; }
 .ov-pill--alert { color: var(--ov-red); border-color: var(--ov-red-border); background: var(--ov-red-bg); }
 .ov-doc-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
 .ov-line-table { width: 100%; border-collapse: collapse; font-family: var(--ov-font-mono); font-size: 11px; }
@@ -4673,6 +4754,13 @@ def _render_batch_kpi_html(batch_result: dict[str, Any] | None) -> str:
     )
 
 
+def _with_intake_notes(batch_result: dict[str, Any]) -> str:
+    """Brief preview, followed by the files a batch left out (System #4 step 8a)."""
+    preview = batch_result.get("brief_preview_md", "")
+    skipped = batch_runner.render_intake_skipped_md(batch_result)
+    return f"{preview}\n\n{skipped}" if skipped else preview
+
+
 def handle_run_batch_audit(
     po_files: Any,
     inv_files: Any,
@@ -4719,7 +4807,7 @@ def handle_run_batch_audit(
             result,
             _render_batch_kpi_html(result),
             result.get("table_rows", []),
-            result.get("brief_preview_md", ""),
+            _with_intake_notes(result),
             rows,
             render_ledger_kpi_html(cid),
             render_storage_status_html(),
@@ -4828,7 +4916,7 @@ def handle_scan_client_inbox(
             batch_result,
             _render_batch_kpi_html(batch_result),
             batch_result.get("table_rows", []),
-            batch_result.get("brief_preview_md", ""),
+            _with_intake_notes(batch_result),
             rows,
             render_ledger_kpi_html(cid),
             render_storage_status_html(),
@@ -4953,6 +5041,32 @@ def refresh_review_queue(client_id: str | None, include_decided: bool) -> tuple[
     return rows, note
 
 
+def _after_review_decision(cid: str, rid: int, saved: dict[str, Any], note: str) -> str:
+    """Chain the decision and label the hold for the improvement agent. Returns a note for the reviewer."""
+    extra = ""
+    uid = saved.get("audit_uid")
+    try:
+        # System #4: every approve/reject is also a chained ledger event for this client.
+        overlord_db.record_review_decision_event(
+            cid, rid, saved["decision"], audit_uid=uid or None, reviewer=saved.get("reviewer") or "console",
+            note=note or "", risk_score=saved.get("risk_score"), risk_band=saved.get("risk_band") or "",
+            edits=saved.get("edits") or None,
+        )
+    except Exception as exc:
+        print(f"[OVERLORD DB ERROR] Review decision not chained: {type(exc).__name__}")
+    if uid:
+        # Approving a hold means the reviewer judged it a false alarm; rejecting confirms it.
+        verdict = "false_positive" if saved["decision"] == "approved" else "confirmed"
+        rule_ids = [str(v.get("rule_id") or v.get("id") or "POLICY") for v in saved["violations"]] or ["MATCH-EXCEPTION"]
+        try:
+            for rule_id in dict.fromkeys(rule_ids):
+                overlord_db.record_audit_feedback(uid, rule_id, verdict, note or "")
+            extra = " Reviewer label recorded for the governed improvement agent."
+        except Exception as exc:
+            extra = f" (Reviewer label not recorded: {escape(str(exc))})"
+    return extra
+
+
 def submit_review_decision(
     client_id: str | None, run_id: Any, decision: str, note: str, include_decided: bool
 ) -> tuple[list[list[Any]], str]:
@@ -4968,21 +5082,169 @@ def submit_review_decision(
     except Exception as exc:
         rows, _ = refresh_review_queue(cid, include_decided)
         return rows, f"❌ {escape(str(exc))}"
-    extra = ""
-    uid = saved.get("audit_uid")
-    if uid:
-        # Approving a hold means the reviewer judged it a false alarm; rejecting confirms it.
-        verdict = "false_positive" if saved["decision"] == "approved" else "confirmed"
-        rule_ids = [str(v.get("rule_id") or v.get("id") or "POLICY") for v in saved["violations"]] or ["MATCH-EXCEPTION"]
-        try:
-            for rule_id in dict.fromkeys(rule_ids):
-                overlord_db.record_audit_feedback(uid, rule_id, verdict, note or "")
-            extra = " Reviewer label recorded for the governed improvement agent."
-        except Exception as exc:
-            extra = f" (Reviewer label not recorded: {escape(str(exc))})"
+    extra = _after_review_decision(cid, rid, saved, note or "")
     rows, _ = refresh_review_queue(cid, include_decided)
     word = "approved for payment" if saved["decision"] == "approved" else "rejected, hold kept"
     return rows, f"✅ Run {rid} {word}.{extra}"
+
+
+# ── System #4 step 11: KhataSync export intake (only built when OVERLORD_KHATASYNC_INTAKE=1) ──
+def import_khatasync_export(
+    client_id: str | None, export_file: Any, include_decided: bool
+) -> tuple[list[list[Any]], str]:
+    """Store a KhataSync reconciliation export as audit runs and refresh the queue."""
+    cid = _resolve_client_id(client_id)
+    path = export_file if isinstance(export_file, str) else getattr(export_file, "name", None)
+    if not path:
+        rows, _ = refresh_review_queue(cid, include_decided)
+        return rows, "⚠️ Choose a KhataSync export (.json) first."
+    try:
+        result = khatasync_intake.import_export(path, cid)
+    except (OSError, ValueError) as exc:
+        rows, _ = refresh_review_queue(cid, include_decided)
+        return rows, f"❌ {escape(str(exc))}"
+    rows, _ = refresh_review_queue(cid, include_decided)
+    note = (
+        f"✅ Imported {result['imported']} KhataSync record(s): "
+        f"{result['held']} held for review, {result['cleared']} cleared."
+    )
+    currency = str((storage.get_client(cid) or {}).get("currency") or "USD").strip().upper()
+    if currency != "INR":
+        note += f" KhataSync amounts are in INR; this workspace's currency is set to {escape(currency)}."
+    if result["skipped"]:
+        note += f" Skipped {len(result['skipped'])}: " + "; ".join(
+            f"{escape(s['file'])} ({escape(s['reason'])})" for s in result["skipped"][:5]
+        )
+    return rows, note
+
+
+# ── System #4 step 9c: split-screen review (only built when OVERLORD_REVIEW_SPLIT_SCREEN=1) ──
+REVIEW_PANEL_OUTPUT_COUNT = 11
+
+
+def _review_source_view(source_file: str, run: dict[str, Any] | None = None) -> tuple[str | None, str]:
+    """(image path for gr.Image, HTML for anything else) for the kept invoice copy.
+
+    With a run, the places its triggered rules point at are boxed in red: on a text PDF from
+    the kept word positions, on a text source by marking the words. Images get no boxes.
+    """
+    if not source_file:
+        return None, "<div class='ov-review-src-empty'>No source copy was kept for this run.</div>"
+    src = Path(source_file)
+    root = review_panel.review_sources_root().resolve()
+    try:
+        resolved = src.resolve()
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        return None, "<div class='ov-review-src-empty'>The source copy is outside the review folder.</div>"
+    if not resolved.is_file():
+        return None, "<div class='ov-review-src-empty'>The source copy is no longer on disk.</div>"
+    terms = review_boxes.highlight_terms(run) if run else []
+    ext = resolved.suffix.lower()
+    if ext in {".png", ".jpg", ".jpeg", ".webp"}:
+        note = "<div class='ov-review-src-note'>Scanned image: no word positions, so nothing is boxed.</div>"
+        return str(resolved), note if terms else ""
+    if ext == ".pdf":
+        page_png = resolved.with_suffix(".page1.png")
+        dpi = 110
+        try:
+            if not page_png.exists():
+                import pymupdf  # type: ignore
+
+                with pymupdf.open(str(resolved)) as doc:
+                    doc[0].get_pixmap(dpi=dpi).save(str(page_png))
+        except Exception as exc:
+            return None, f"<div class='ov-review-src-empty'>Could not draw the PDF page: {escape(str(exc))}</div>"
+        if not terms:
+            return str(page_png), ""
+        pages = review_boxes.load_words(resolved)
+        boxes = review_boxes.find_boxes(pages, terms)
+        if not pages:
+            return str(page_png), "<div class='ov-review-src-note'>No text layer in this PDF, so nothing is boxed.</div>"
+        page1 = [b for b in boxes if b["page"] == 0]
+        try:
+            boxed = review_boxes.draw_boxes(page_png, page1, scale=dpi / 72.0)
+        except Exception as exc:
+            return str(page_png), f"<div class='ov-review-src-note'>Could not draw boxes: {escape(str(exc))}</div>"
+        later = len(boxes) - len(page1)
+        note = f"{len(page1)} place(s) boxed in red on page 1" + (f", {later} more on later pages." if later else ".")
+        if not boxes:
+            note = "The flagged figures were not found on the page, so nothing is boxed."
+        return str(boxed), f"<div class='ov-review-src-note'>{escape(note)}</div>"
+    text = resolved.read_text(encoding="utf-8", errors="replace")
+    return None, f"<pre class='ov-review-src-text'>{review_boxes.mark_text_html(text, terms)}</pre>"
+
+
+def load_review_panel(client_id: str | None, run_id: Any) -> tuple[Any, ...]:
+    """Fill the split screen for one held run: source on the left, fields and rules on the right."""
+    cid = _resolve_client_id(client_id)
+    blank = (None, "", "", "", "", "", 0.0, 0.0, 0.0, "")
+    try:
+        rid = int(float(run_id))
+    except (TypeError, ValueError):
+        return (*blank, "⚠️ Enter the **Run** number of a row in the table.")
+    run = storage.get_audit_run(cid, rid)
+    if run is None:
+        return (*blank, f"⚠️ Run {rid} does not exist for this client.")
+    detail = review_panel.review_detail(run)
+    image, html = _review_source_view(str(run.get("source_file") or ""), run)
+    f = detail["fields"]
+    return (
+        image, html, detail["badge_html"], review_panel.rules_markdown(detail["rules"]),
+        f["vendor_gstin"], f["invoice_date"], f["hsn_codes"], f["cgst"], f["sgst"], f["igst"],
+        f"Run {rid} · {escape(str(detail['vendor']))} · {escape(str(detail['invoice_id']))}",
+    )
+
+
+def submit_edit_and_approve(
+    client_id: str | None, run_id: Any, note: str,
+    gstin: Any, invoice_date: Any, hsn: Any, cgst: Any, sgst: Any, igst: Any, include_decided: bool,
+) -> tuple[list[list[Any]], str]:
+    """Approve a held run with corrected GST fields. The audit run stays as recorded; edits go with the decision."""
+    cid = _resolve_client_id(client_id)
+    try:
+        rid = int(float(run_id))
+    except (TypeError, ValueError):
+        rows, _ = refresh_review_queue(cid, include_decided)
+        return rows, "⚠️ Enter the **Run** number of a row in the table."
+    run = storage.get_audit_run(cid, rid)
+    if run is None:
+        rows, _ = refresh_review_queue(cid, include_decided)
+        return rows, f"❌ Run {rid} does not exist for this client."
+    submitted = {"vendor_gstin": gstin, "invoice_date": invoice_date, "hsn_codes": hsn,
+                 "cgst": cgst, "sgst": sgst, "igst": igst}
+    changes, errors = review_panel.clean_edits(review_panel.current_fields(run), submitted)
+    rows, _ = refresh_review_queue(cid, include_decided)
+    if errors:
+        return rows, "❌ Not saved. " + " ".join(escape(e) for e in errors)
+    if not changes:
+        return rows, "ℹ️ No field was changed. Use **Approve** to approve as recorded."
+    try:
+        saved = storage.record_review_decision(cid, rid, "approved", note or "", reviewer="console", edits=changes)
+    except Exception as exc:
+        return rows, f"❌ {escape(str(exc))}"
+    extra = _after_review_decision(cid, rid, saved, note or "")
+    rows, _ = refresh_review_queue(cid, include_decided)
+    fixed = ", ".join(review_panel.FIELD_LABELS[k] for k in changes)
+    return rows, f"✅ Run {rid} approved with corrections to {escape(fixed)}.{extra}"
+
+
+def bulk_approve_low_risk(client_id: str | None, include_decided: bool) -> tuple[list[list[Any]], str]:
+    """Approve every pending held run in the LOW risk band. Unscored runs are never included."""
+    cid = _resolve_client_id(client_id)
+    ids = review_panel.bulk_approvable_ids(storage.list_review_queue(cid))
+    done: list[int] = []
+    for rid in ids:
+        try:
+            saved = storage.record_review_decision(cid, rid, "approved", "bulk approve: LOW risk", reviewer="console")
+        except Exception:
+            continue
+        _after_review_decision(cid, rid, saved, "bulk approve: LOW risk")
+        done.append(rid)
+    rows, _ = refresh_review_queue(cid, include_decided)
+    if not done:
+        return rows, "No pending runs are in the LOW risk band."
+    return rows, f"✅ Approved {len(done)} LOW-risk run(s): {', '.join(str(i) for i in done)}."
 
 
 def _enter_audit_console() -> tuple[Any, Any]:
@@ -5428,6 +5690,39 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                         review_submit_btn = gr.Button("Record Decision", elem_classes=["ov-exec-btn"], scale=2)
                         review_refresh_btn = gr.Button("Refresh Queue", elem_classes=["ov-quick-btn"], scale=1)
                         review_show_decided = gr.Checkbox(label="Show decided", value=False, scale=1)
+                    if khatasync_intake.KHATASYNC_INTAKE:
+                        with gr.Row():
+                            ks_export_file = gr.File(
+                                label="KhataSync export (.json from the Office Kit Companion)",
+                                file_types=[".json"],
+                                type="filepath",
+                                scale=3,
+                            )
+                            ks_import_btn = gr.Button("Import KhataSync export", elem_classes=["ov-quick-btn"], scale=1)
+                    if review_panel.REVIEW_SPLIT_SCREEN:
+                        gr.HTML('<div class="ov-doc-header"><span class="ov-doc-title">SPLIT-SCREEN REVIEW</span></div>')
+                        rv_title_md = gr.Markdown("Enter a Run # above and press **Open in split screen**.")
+                        with gr.Row():
+                            rv_open_btn = gr.Button("Open in split screen", elem_classes=["ov-quick-btn"], scale=1)
+                            rv_bulk_btn = gr.Button("Approve all LOW risk", elem_classes=["ov-quick-btn"], scale=1)
+                        with gr.Row(equal_height=False):
+                            with gr.Column(scale=1):
+                                rv_src_image = gr.Image(label="Source invoice", type="filepath", interactive=False)
+                                rv_src_html = gr.HTML()
+                            with gr.Column(scale=1):
+                                rv_badge_html = gr.HTML()
+                                rv_rules_md = gr.Markdown()
+                                rv_gstin = gr.Textbox(label=review_panel.FIELD_LABELS["vendor_gstin"])
+                                rv_date = gr.Textbox(label=review_panel.FIELD_LABELS["invoice_date"])
+                                rv_hsn = gr.Textbox(label=review_panel.FIELD_LABELS["hsn_codes"])
+                                with gr.Row():
+                                    rv_cgst = gr.Number(label=review_panel.FIELD_LABELS["cgst"])
+                                    rv_sgst = gr.Number(label=review_panel.FIELD_LABELS["sgst"])
+                                    rv_igst = gr.Number(label=review_panel.FIELD_LABELS["igst"])
+                                with gr.Row():
+                                    rv_approve_btn = gr.Button("Approve", elem_classes=["ov-exec-btn"])
+                                    rv_edit_btn = gr.Button("Edit & Approve", elem_classes=["ov-exec-btn"])
+                                    rv_reject_btn = gr.Button("Reject", elem_classes=["ov-quick-btn"])
 
                 with gr.Tab("Batch Leakage Audit (Client Mode)"):
                     batch_state = gr.State(None)
@@ -5687,6 +5982,42 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         outputs=[review_table, review_note_md],
         queue=False,
     )
+    if khatasync_intake.KHATASYNC_INTAKE:
+        ks_import_btn.click(
+            fn=import_khatasync_export,
+            inputs=[client_selector, ks_export_file, review_show_decided],
+            outputs=[review_table, review_note_md],
+            queue=False,
+        )
+    if review_panel.REVIEW_SPLIT_SCREEN:
+        rv_panel_outputs = [
+            rv_src_image, rv_src_html, rv_badge_html, rv_rules_md,
+            rv_gstin, rv_date, rv_hsn, rv_cgst, rv_sgst, rv_igst, rv_title_md,
+        ]
+        assert len(rv_panel_outputs) == REVIEW_PANEL_OUTPUT_COUNT
+        rv_open_btn.click(
+            fn=load_review_panel, inputs=[client_selector, review_run_id], outputs=rv_panel_outputs, queue=False,
+        )
+        for _rv_btn, _rv_word in ((rv_approve_btn, "Approved"), (rv_reject_btn, "Rejected")):
+            _rv_btn.click(
+                fn=lambda cid, rid, note, inc, word=_rv_word: submit_review_decision(cid, rid, word, note, inc),
+                inputs=[client_selector, review_run_id, review_comment, review_show_decided],
+                outputs=[review_table, review_note_md],
+                queue=False,
+            )
+        rv_edit_btn.click(
+            fn=submit_edit_and_approve,
+            inputs=[client_selector, review_run_id, review_comment, rv_gstin, rv_date, rv_hsn,
+                    rv_cgst, rv_sgst, rv_igst, review_show_decided],
+            outputs=[review_table, review_note_md],
+            queue=False,
+        )
+        rv_bulk_btn.click(
+            fn=bulk_approve_low_risk,
+            inputs=[client_selector, review_show_decided],
+            outputs=[review_table, review_note_md],
+            queue=False,
+        )
     for _btn, (_label, _prefix) in zip(sample_buttons, SAMPLE_SCENARIO_BUTTONS, strict=True):
         _btn.click(
             fn=lambda prefix=_prefix: _enter_console_with_scenario(prefix),
