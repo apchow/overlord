@@ -50,6 +50,7 @@ import audit_risk
 import auth
 import batch_runner
 import inbox_watcher
+import khatasync_intake
 import overlord_db
 import policy_engine
 import review_boxes
@@ -5087,6 +5088,33 @@ def submit_review_decision(
     return rows, f"✅ Run {rid} {word}.{extra}"
 
 
+# ── System #4 step 11: KhataSync export intake (only built when OVERLORD_KHATASYNC_INTAKE=1) ──
+def import_khatasync_export(
+    client_id: str | None, export_file: Any, include_decided: bool
+) -> tuple[list[list[Any]], str]:
+    """Store a KhataSync reconciliation export as audit runs and refresh the queue."""
+    cid = _resolve_client_id(client_id)
+    path = export_file if isinstance(export_file, str) else getattr(export_file, "name", None)
+    if not path:
+        rows, _ = refresh_review_queue(cid, include_decided)
+        return rows, "⚠️ Choose a KhataSync export (.json) first."
+    try:
+        result = khatasync_intake.import_export(path, cid)
+    except (OSError, ValueError) as exc:
+        rows, _ = refresh_review_queue(cid, include_decided)
+        return rows, f"❌ {escape(str(exc))}"
+    rows, _ = refresh_review_queue(cid, include_decided)
+    note = (
+        f"✅ Imported {result['imported']} KhataSync record(s): "
+        f"{result['held']} held for review, {result['cleared']} cleared."
+    )
+    if result["skipped"]:
+        note += f" Skipped {len(result['skipped'])}: " + "; ".join(
+            f"{escape(s['file'])} ({escape(s['reason'])})" for s in result["skipped"][:5]
+        )
+    return rows, note
+
+
 # ── System #4 step 9c: split-screen review (only built when OVERLORD_REVIEW_SPLIT_SCREEN=1) ──
 REVIEW_PANEL_OUTPUT_COUNT = 11
 
@@ -5659,6 +5687,15 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
                         review_submit_btn = gr.Button("Record Decision", elem_classes=["ov-exec-btn"], scale=2)
                         review_refresh_btn = gr.Button("Refresh Queue", elem_classes=["ov-quick-btn"], scale=1)
                         review_show_decided = gr.Checkbox(label="Show decided", value=False, scale=1)
+                    if khatasync_intake.KHATASYNC_INTAKE:
+                        with gr.Row():
+                            ks_export_file = gr.File(
+                                label="KhataSync export (.json from the Office Kit Companion)",
+                                file_types=[".json"],
+                                type="filepath",
+                                scale=3,
+                            )
+                            ks_import_btn = gr.Button("Import KhataSync export", elem_classes=["ov-quick-btn"], scale=1)
                     if review_panel.REVIEW_SPLIT_SCREEN:
                         gr.HTML('<div class="ov-doc-header"><span class="ov-doc-title">SPLIT-SCREEN REVIEW</span></div>')
                         rv_title_md = gr.Markdown("Enter a Run # above and press **Open in split screen**.")
@@ -5942,6 +5979,13 @@ with gr.Blocks(title="PROJECT OVERLORD // FINANCIAL DEFENSE ENGINE", fill_width=
         outputs=[review_table, review_note_md],
         queue=False,
     )
+    if khatasync_intake.KHATASYNC_INTAKE:
+        ks_import_btn.click(
+            fn=import_khatasync_export,
+            inputs=[client_selector, ks_export_file, review_show_decided],
+            outputs=[review_table, review_note_md],
+            queue=False,
+        )
     if review_panel.REVIEW_SPLIT_SCREEN:
         rv_panel_outputs = [
             rv_src_image, rv_src_html, rv_badge_html, rv_rules_md,
